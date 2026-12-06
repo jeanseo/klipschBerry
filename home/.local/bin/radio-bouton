@@ -3,12 +3,15 @@
 
 Appui court      : station suivante (ou reprise de la derniere si la radio est arretee).
                    Met d'abord Spotify en pause si Klipsch est l'appareil Spotify actif.
-Triple appui     : coupe radio/Spotify et lance « Le Paraguay n'est plus ce qu'il etait » (Sardou) a 0:38.
+Triple appui     : coupe radio/Spotify et lance le morceau Spotify de config.json
+                   (par defaut « Le Paraguay n'est plus ce qu'il etait », Sardou, a 0:38).
 Maintien 1 s     : arret de la radio.
 Maintien 5 s     : extinction du Pi. Un appui sur le bouton (GPIO3) le rallume.
 
 La radio s'arrete aussi quand Spotify se met a jouer sur l'enceinte.
+stations.tsv et config.json sont relus a chaud (modifies par radio-admin).
 """
+import hashlib
 import json
 import os
 import signal
@@ -23,12 +26,28 @@ GPIO = int(os.environ.get("RADIO_GPIO", "3"))   # GPIO3 : seule broche qui rallu
 DELAI = 1.5              # secondes de calme apres le dernier appui avant de lancer la station
 DELAI_EXTINCTION = 5.0   # secondes de maintien pour eteindre le Pi
 FENETRE_TRIPLE = 0.6     # secondes max entre deux appuis d'un triple appui
-MORCEAU_TRIPLE = "spotify:track:249mprlF9YymTRuj65bRL5"   # Sardou - Le Paraguay n'est plus ce qu'il etait
-DEBUT_TRIPLE_MS = 38_000                                    # le morceau demarre a 0:38
 BASE = Path.home() / ".local/share/radio-bouton"
 ETAT = BASE / "derniere"
+FICHIER_STATIONS = BASE / "stations.tsv"
+CONFIG = BASE / "config.json"
 SOLOIST = "/usr/local/bin/soloist"
-STATIONS = [l.split("\t") for l in (BASE / "stations.tsv").read_text().splitlines() if l.strip()]
+TRIPLE_DEFAUT = {"uri": "spotify:track:249mprlF9YymTRuj65bRL5", "debut_s": 38}
+ANNONCES_DEFAUT = {"arret": "Radio arrêtée", "pret": "Radio prête", "extinction": "Extinction"}
+
+
+def lire_stations():
+    return [l.split("\t") for l in FICHIER_STATIONS.read_text().splitlines() if l.strip()]
+
+def voix_texte(texte):
+    """Nom du fichier d'annonce : sha1 du texte lu (meme calcul que radio-voix et radio-admin)."""
+    return f"st-{hashlib.sha1(texte.strip().encode()).hexdigest()[:12]}.wav"
+
+def voix_station(station):
+    return voix_texte(station[2] if len(station) > 2 and station[2].strip() else station[0])
+
+
+STATIONS = lire_stations()
+mtime_stations = FICHIER_STATIONS.stat().st_mtime
 
 verrou = threading.Lock()
 minuterie = None   # lance la station DELAI secondes apres le dernier appui
@@ -42,6 +61,41 @@ try:
     index = int(ETAT.read_text()) % len(STATIONS)
 except Exception:
     index = 0
+
+
+def recharger_stations():
+    """Relit stations.tsv s'il a change, en restant sur la meme station (par son nom)."""
+    global STATIONS, mtime_stations, index
+    try:
+        m = FICHIER_STATIONS.stat().st_mtime
+        if m == mtime_stations:
+            return
+        nouvelles = lire_stations()
+    except Exception as e:
+        print(f"stations.tsv illisible : {e}", flush=True)
+        return
+    if not nouvelles:
+        return
+    nom = STATIONS[index][0] if index < len(STATIONS) else None
+    noms = [st[0] for st in nouvelles]
+    STATIONS, mtime_stations = nouvelles, m
+    index = noms.index(nom) if nom in noms else min(index, len(STATIONS) - 1)
+    ETAT.write_text(str(index))
+    print(f"stations rechargees : {len(STATIONS)}", flush=True)
+
+def lire_config():
+    try:
+        return json.loads(CONFIG.read_text())
+    except Exception as e:
+        print(f"config.json illisible : {e}", flush=True)
+        return {}
+
+def config_triple():
+    return {**TRIPLE_DEFAUT, **lire_config().get("triple", {})}
+
+def annonce_systeme(cle):
+    """Fichier de l'annonce systeme (arret, pret, extinction), texte modifiable dans config.json."""
+    return voix_texte(lire_config().get("annonces", {}).get(cle) or ANNONCES_DEFAUT[cle])
 
 
 # --- MPD et annonces -----------------------------------------------------
@@ -166,8 +220,10 @@ def triple():
         if voix and voix.poll() is None:
             voix.terminate()
         mpc("stop")
-        index = index_avant   # les 2 premiers appuis ne font pas avancer les stations
-    threading.Thread(target=jouer_spotify, args=(MORCEAU_TRIPLE, DEBUT_TRIPLE_MS), daemon=True).start()
+        index = min(index_avant, len(STATIONS) - 1)   # les 2 premiers appuis ne font pas avancer les stations
+    t = config_triple()
+    debut_ms = int(float(t.get("debut_s") or 0) * 1000)
+    threading.Thread(target=jouer_spotify, args=(t["uri"], debut_ms), daemon=True).start()
 
 def court():
     global index, minuterie, appuis, dernier_appui, index_avant
@@ -182,12 +238,13 @@ def court():
         triple()
         return
     with verrou:
+        recharger_stations()
         if (minuterie and minuterie.is_alive()) or en_lecture():
             index = (index + 1) % len(STATIONS)
         # sinon : reprise de la derniere station
         threading.Thread(target=pause_spotify, daemon=True).start()
         mpc("stop")
-        annoncer(f"{index}.wav")
+        annoncer(voix_station(STATIONS[index]))
         if minuterie:
             minuterie.cancel()
         minuterie = threading.Timer(DELAI, lancer)
@@ -200,7 +257,7 @@ def arret_radio():
         if minuterie:
             minuterie.cancel()
         mpc("stop")
-        annoncer("arret.wav")
+        annoncer(annonce_systeme("arret"))
         print("arret", flush=True)
 
 def eteindre():
@@ -211,7 +268,7 @@ def eteindre():
             minuterie.cancel()
         mpc("stop")
     print("extinction du Pi", flush=True)
-    annoncer("extinction.wav")
+    annoncer(annonce_systeme("extinction"))
     voix.wait()
     subprocess.run(["sudo", "-n", "/usr/bin/systemctl", "poweroff"])
 
@@ -238,7 +295,7 @@ def annoncer_pret():
             break
         time.sleep(1)
     time.sleep(4)   # laisse PipeWire et l'enceinte finir de s'initialiser
-    annoncer("pret.wav")
+    annoncer(annonce_systeme("pret"))
 
 
 bouton = Button(GPIO, pull_up=True, bounce_time=0.05, hold_time=1.0, hold_repeat=True)

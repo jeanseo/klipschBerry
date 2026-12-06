@@ -1,0 +1,13 @@
+[Unit]
+Description=Interface web d'administration du bouton radio (port 80)
+After=network-online.target
+
+[Service]
+# port < 1024 autorise par /etc/sysctl.d/50-radio-admin.conf
+Environment=RADIO_ADMIN_PORT=80
+ExecStart=%h/.local/bin/radio-admin
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,499 @@
+#!/usr/bin/env python3
+"""Interface web d'administration du bouton radio (port 8080 par defaut, 80 via le service).
+
+- stations : nom, url du flux, prononciation, ordre (stations.tsv)
+- generation des annonces vocales (radio-voix, seulement les manquantes)
+- annonces systeme (arret, demarrage, extinction) et morceau Spotify du triple appui (config.json)
+
+radio-bouton relit ces fichiers a chaud : pas besoin de le redemarrer.
+Pas d'authentification : a n'exposer que sur le reseau local.
+"""
+import hashlib
+import json
+import os
+import re
+import subprocess
+import threading
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+PORT = int(os.environ.get("RADIO_ADMIN_PORT", "8080"))
+BASE = Path.home() / ".local/share/radio-bouton"
+STATIONS = BASE / "stations.tsv"
+CONFIG = BASE / "config.json"
+VOIX = BASE / "voix"
+PLAYLIST = Path.home() / ".config/mpd/playlists/radios.m3u"
+RADIO_VOIX = Path.home() / ".local/bin/radio-voix"
+TRIPLE_DEFAUT = {"uri": "spotify:track:249mprlF9YymTRuj65bRL5", "debut_s": 38}
+ANNONCES_DEFAUT = {"arret": "Radio arrêtée", "pret": "Radio prête", "extinction": "Extinction"}
+ANNONCES_LIBELLES = {"arret": "Arrêt (maintien 1 s)", "pret": "Démarrage du Pi", "extinction": "Extinction (maintien 5 s)"}
+
+verrou = threading.Lock()
+generation = {"en_cours": False, "journal": "", "code": None}
+titres = {}   # cache uri -> titre Spotify
+
+
+# --- fichiers ------------------------------------------------------------
+
+def ecrire(chemin, texte):
+    """Ecriture atomique : radio-bouton ne lit jamais un fichier a moitie ecrit."""
+    tmp = chemin.with_suffix(chemin.suffix + ".tmp")
+    tmp.write_text(texte)
+    tmp.replace(chemin)
+
+def texte_lu(st):
+    return st["prononciation"] or st["nom"]
+
+def fichier_voix(texte):
+    return f"st-{hashlib.sha1(texte.strip().encode()).hexdigest()[:12]}.wav"
+
+def lire_annonces(cfg):
+    a = cfg.get("annonces", {})
+    liste = []
+    for cle, defaut in ANNONCES_DEFAUT.items():
+        texte = a.get(cle) or defaut
+        liste.append({"cle": cle, "libelle": ANNONCES_LIBELLES[cle], "texte": texte, "defaut": defaut,
+                      "voix": fichier_voix(texte), "voix_ok": (VOIX / fichier_voix(texte)).exists()})
+    return liste
+
+def lire_stations():
+    stations = []
+    for ligne in STATIONS.read_text().splitlines():
+        if not ligne.strip():
+            continue
+        c = ligne.split("\t") + ["", ""]
+        st = {"nom": c[0].strip(), "url": c[1].strip(), "prononciation": c[2].strip()}
+        st["voix"] = fichier_voix(texte_lu(st))
+        st["voix_ok"] = (VOIX / st["voix"]).exists()
+        stations.append(st)
+    return stations
+
+def ecrire_stations(stations):
+    propre = []
+    for st in stations:
+        nom = " ".join(str(st.get("nom", "")).split())
+        url = str(st.get("url", "")).strip()
+        pron = " ".join(str(st.get("prononciation", "")).split())
+        if not nom:
+            raise ValueError("une station n'a pas de nom")
+        if not re.match(r"^https?://\S+$", url):
+            raise ValueError(f"url invalide pour « {nom} »")
+        propre.append((nom, url, pron if pron and pron != nom else ""))
+    if not propre:
+        raise ValueError("il faut au moins une station")
+    ecrire(STATIONS, "".join("\t".join(s if s[2] else s[:2]) + "\n" for s in propre))
+    PLAYLIST.parent.mkdir(parents=True, exist_ok=True)
+    ecrire(PLAYLIST, "".join(s[1] + "\n" for s in propre))
+
+def lire_config():
+    try:
+        return json.loads(CONFIG.read_text())
+    except Exception:
+        return {"triple": dict(TRIPLE_DEFAUT)}
+
+def normaliser_spotify(valeur):
+    """Lien open.spotify.com, URI spotify:... ou identifiant seul -> URI."""
+    v = valeur.strip()
+    m = re.search(r"open\.spotify\.com/(?:intl-[a-z-]+/)?(track|album|playlist|episode)/([A-Za-z0-9]{22})", v)
+    if m:
+        return f"spotify:{m.group(1)}:{m.group(2)}"
+    m = re.fullmatch(r"spotify:(track|album|playlist|episode):([A-Za-z0-9]{22})", v)
+    if m:
+        return v
+    if re.fullmatch(r"[A-Za-z0-9]{22}", v):
+        return f"spotify:track:{v}"
+    raise ValueError("lien ou identifiant Spotify non reconnu")
+
+def titre_spotify(uri):
+    if uri in titres:
+        return titres[uri]
+    _, genre, ident = uri.split(":")
+    url = "https://open.spotify.com/oembed?url=" + urllib.parse.quote(f"https://open.spotify.com/{genre}/{ident}")
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            titres[uri] = json.load(r).get("title", "")
+    except Exception:
+        return ""
+    return titres[uri]
+
+
+# --- generation des voix -------------------------------------------------
+
+def generer_voix():
+    generation.update(en_cours=True, journal="", code=None)
+    try:
+        p = subprocess.Popen([str(RADIO_VOIX)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        for ligne in p.stdout:
+            if not ligne.startswith(("INFO", "WARNING", "DEBUG")):
+                generation["journal"] += ligne
+        generation["code"] = p.wait()
+    except Exception as e:
+        generation["journal"] += f"erreur : {e}\n"
+        generation["code"] = -1
+    finally:
+        generation["en_cours"] = False
+
+
+# --- serveur HTTP --------------------------------------------------------
+
+class Admin(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def repondre(self, code, corps, type_="application/json; charset=utf-8"):
+        if isinstance(corps, (dict, list)):
+            corps = json.dumps(corps, ensure_ascii=False)
+        if isinstance(corps, str):
+            corps = corps.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", type_)
+        self.send_header("Content-Length", str(len(corps)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(corps)
+
+    def etat(self):
+        cfg = lire_config()
+        triple = {**TRIPLE_DEFAUT, **cfg.get("triple", {})}
+        return {"stations": lire_stations(), "annonces": lire_annonces(cfg), "triple": triple, "generation": generation}
+
+    def do_GET(self):
+        chemin = urllib.parse.urlparse(self.path).path
+        if chemin == "/":
+            return self.repondre(200, PAGE, "text/html; charset=utf-8")
+        if chemin == "/api/etat":
+            return self.repondre(200, self.etat())
+        if chemin == "/api/titre":
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("q", [""])[0]
+            try:
+                uri = normaliser_spotify(q)
+            except ValueError as e:
+                return self.repondre(400, {"erreur": str(e)})
+            return self.repondre(200, {"uri": uri, "titre": titre_spotify(uri)})
+        m = re.fullmatch(r"/voix/(st-[0-9a-f]{12}\.wav)", chemin)
+        if m and (VOIX / m.group(1)).exists():
+            return self.repondre(200, (VOIX / m.group(1)).read_bytes(), "audio/wav")
+        self.repondre(404, {"erreur": "introuvable"})
+
+    def do_POST(self):
+        chemin = urllib.parse.urlparse(self.path).path
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            donnees = json.loads(self.rfile.read(n) or b"{}")
+            with verrou:
+                if chemin == "/api/stations":
+                    ecrire_stations(donnees.get("stations", []))
+                elif chemin == "/api/triple":
+                    uri = normaliser_spotify(str(donnees.get("uri", "")))
+                    debut = float(donnees.get("debut_s") or 0)
+                    if not 0 <= debut < 3600:
+                        raise ValueError("seconde de depart invalide")
+                    cfg = lire_config()
+                    cfg["triple"] = {"uri": uri, "debut_s": int(debut) if debut == int(debut) else round(debut, 1)}
+                    ecrire(CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+                elif chemin == "/api/annonces":
+                    annonces = {}
+                    for cle in ANNONCES_DEFAUT:
+                        texte = " ".join(str(donnees.get(cle, "")).split())
+                        if not texte:
+                            raise ValueError(f"l'annonce « {ANNONCES_LIBELLES[cle]} » est vide")
+                        annonces[cle] = texte
+                    cfg = lire_config()
+                    cfg["annonces"] = annonces
+                    ecrire(CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+                elif chemin == "/api/voix":
+                    if not generation["en_cours"]:
+                        generation["en_cours"] = True
+                        threading.Thread(target=generer_voix, daemon=True).start()
+                else:
+                    return self.repondre(404, {"erreur": "introuvable"})
+        except (ValueError, TypeError) as e:
+            return self.repondre(400, {"erreur": str(e)})
+        self.repondre(200, self.etat())
+
+
+PAGE = r"""<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Radio Klipsch</title>
+<style>
+:root{--fond:#f6f5f2;--carte:#fff;--texte:#1d1d1f;--doux:#6e6e73;--bord:#dcdad5;--accent:#0a6c5a;--accent-txt:#fff;--alerte:#b4471f;--ok:#1d7a3a;--champ:#fff}
+@media (prefers-color-scheme:dark){:root{--fond:#161616;--carte:#222;--texte:#ececec;--doux:#a0a0a5;--bord:#3a3a3a;--accent:#3fb59a;--accent-txt:#06221c;--alerte:#ff9a6b;--ok:#6fd38a;--champ:#1a1a1a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--fond);color:var(--texte);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:860px;margin:0 auto;padding:20px 16px 80px}
+h1{font-size:22px;margin:0 0 4px}
+h2{font-size:17px;margin:0}
+.sous{color:var(--doux);margin:0 0 20px}
+section{background:var(--carte);border:1px solid var(--bord);border-radius:12px;padding:16px;margin-bottom:18px}
+.tete{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.station{display:grid;grid-template-columns:34px 22px 1fr auto;gap:8px;align-items:start;padding:10px 0;border-top:1px solid var(--bord);background:var(--carte)}
+.poignee{width:34px;height:34px;display:grid;place-items:center;color:var(--doux);cursor:grab;touch-action:none;border-radius:7px;user-select:none}
+.poignee:hover{color:var(--texte);background:var(--fond)}
+.poignee svg{width:22px;height:22px;fill:currentColor}
+.station.glisse{position:relative;z-index:2;border-radius:10px;box-shadow:0 6px 20px rgba(0,0,0,.18);outline:2px solid var(--accent);cursor:grabbing}
+.station.glisse .poignee{cursor:grabbing;color:var(--accent)}
+body.glisse-en-cours{user-select:none;cursor:grabbing}
+.station:first-of-type{border-top:0}
+.num{color:var(--doux);font-variant-numeric:tabular-nums;padding-top:8px;text-align:right}
+.champs{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.champs .url{grid-column:1/-1}
+.infos{grid-column:1/-1;display:flex;gap:10px;align-items:center;font-size:13px;color:var(--doux);flex-wrap:wrap}
+input{width:100%;font:inherit;color:var(--texte);background:var(--champ);border:1px solid var(--bord);border-radius:7px;padding:7px 9px;min-width:0}
+input:focus{outline:2px solid var(--accent);outline-offset:-1px}
+button{font:inherit;cursor:pointer;border:1px solid var(--bord);background:var(--champ);color:var(--texte);border-radius:7px;padding:6px 12px}
+button:hover:not(:disabled){border-color:var(--accent)}
+button:disabled{opacity:.4;cursor:default}
+button.prim{background:var(--accent);color:var(--accent-txt);border-color:var(--accent);font-weight:600}
+.ico{width:34px;height:30px;padding:0;display:grid;place-items:center}
+.lien{border:0;background:none;color:var(--accent);padding:0;text-decoration:underline;font-size:13px}
+.badge-ok{color:var(--ok)}.badge-non{color:var(--alerte)}
+pre{background:var(--champ);border:1px solid var(--bord);border-radius:7px;padding:8px;max-height:180px;overflow:auto;font-size:12px;white-space:pre-wrap;margin:10px 0 0}
+.ligne{display:flex;gap:8px;flex-wrap:wrap;align-items:end}
+.ligne label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--doux)}
+.ligne .large{flex:1 1 280px}
+.titre{margin-top:8px;font-size:14px}
+.annonce{display:grid;grid-template-columns:200px 1fr;gap:4px 10px;align-items:center;padding:8px 0;border-top:1px solid var(--bord)}
+.annonce:first-child{border-top:0}
+.annonce label{font-size:14px}
+.annonce .infos{grid-column:2}
+#annonces{margin-bottom:12px}
+@media (max-width:560px){.annonce{grid-template-columns:1fr}.annonce .infos{grid-column:1}}
+#toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:var(--texte);color:var(--fond);padding:9px 16px;border-radius:9px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:calc(100% - 32px)}
+#toast.vu{opacity:1}
+@media (max-width:560px){.champs{grid-template-columns:1fr}.station{grid-template-columns:30px 16px 1fr auto}}
+</style>
+</head>
+<body>
+<main>
+<h1>Radio Klipsch</h1>
+<p class="sous">Stations du bouton, annonces vocales et morceau du triple appui.</p>
+
+<section>
+  <div class="tete">
+    <h2>Stations</h2>
+    <div style="display:flex;gap:8px">
+      <button id="ajouter">+ Ajouter</button>
+      <button id="enregistrer" class="prim" disabled>Enregistrer</button>
+    </div>
+  </div>
+  <div id="liste"></div>
+</section>
+
+<section>
+  <div class="tete">
+    <h2>Annonces vocales</h2>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button id="generer">Générer les voix manquantes</button>
+      <button id="enr-annonces" class="prim" disabled>Enregistrer</button>
+    </div>
+  </div>
+  <div id="annonces"></div>
+  <div id="etatvoix" class="sous" style="margin:0"></div>
+  <pre id="journal" hidden></pre>
+</section>
+
+<section>
+  <div class="tete"><h2>Triple appui</h2></div>
+  <div class="ligne">
+    <label class="large">Lien ou identifiant Spotify (morceau, album, playlist)
+      <input id="uri" placeholder="https://open.spotify.com/track/…"></label>
+    <label style="width:110px">Départ (m:ss)
+      <input id="debut" placeholder="0:38"></label>
+    <button id="triple" class="prim">Enregistrer</button>
+  </div>
+  <div id="titre" class="titre"></div>
+</section>
+</main>
+<div id="toast"></div>
+
+<script>
+let stations = [], annonces = [], annoncesModifiees = false, modifie = false, audio = new Audio(), lecture = null;
+const $ = s => document.querySelector(s);
+
+function toast(t) { const e = $("#toast"); e.textContent = t; e.classList.add("vu"); clearTimeout(toast.t); toast.t = setTimeout(() => e.classList.remove("vu"), 2600); }
+async function api(chemin, corps) {
+  const r = await fetch(chemin, corps === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(corps)});
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.erreur || r.statusText);
+  return j;
+}
+function marquer(v) { modifie = v; $("#enregistrer").disabled = !v; }
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+
+function jouer(src, cle, bouton) {
+  if (lecture === cle) { audio.pause(); lecture = null; rafraichir(); return; }
+  audio.pause(); audio = new Audio(src); lecture = cle;
+  audio.onended = audio.onerror = () => { if (audio.error) toast("Lecture impossible dans le navigateur"); lecture = null; rafraichir(); };
+  audio.play().catch(() => {}); rafraichir();
+}
+function rafraichir() { dessiner(); dessinerAnnonces(); }
+
+function marquerAnnonces(v) { annoncesModifiees = v; $("#enr-annonces").disabled = !v; }
+function dessinerAnnonces() {
+  const l = $("#annonces"); l.innerHTML = "";
+  annonces.forEach(a => {
+    const d = document.createElement("div"); d.className = "annonce";
+    const etat = a.voix_ok === undefined ? '<span class="badge-non">voix : enregistrer puis générer</span>'
+      : a.voix_ok ? `<span class="badge-ok">voix prête</span> <button class="lien" data-voix>${lecture === "a" + a.cle ? "■ arrêter" : "▶ écouter l'annonce"}</button>`
+      : '<span class="badge-non">voix à générer</span>';
+    d.innerHTML = `<label for="an-${a.cle}">${esc(a.libelle)}</label>
+      <input id="an-${a.cle}" value="${esc(a.texte)}" placeholder="${esc(a.defaut)}">
+      <div class="infos">${etat}</div>`;
+    d.querySelector("input").oninput = ev => { a.texte = ev.target.value; delete a.voix_ok; marquerAnnonces(true); d.querySelector(".infos").innerHTML = '<span class="badge-non">voix : enregistrer puis générer</span>'; };
+    const v = d.querySelector("[data-voix]"); if (v) v.onclick = () => jouer("/voix/" + a.voix, "a" + a.cle);
+    l.appendChild(d);
+  });
+}
+
+function dessiner() {
+  const l = $("#liste"); l.innerHTML = "";
+  stations.forEach((st, i) => {
+    const d = document.createElement("div"); d.className = "station";
+    const voix = st.voix_ok === undefined ? '<span class="badge-non">voix : enregistrer puis générer</span>'
+      : st.voix_ok ? `<span class="badge-ok">voix prête</span> <button class="lien" data-voix>${lecture === "v" + i ? "■ arrêter" : "▶ écouter l'annonce"}</button>`
+      : '<span class="badge-non">voix à générer</span>';
+    d.dataset.i = i;
+    d.innerHTML = `<div class="poignee" title="Glisser pour changer l'ordre" aria-label="Changer l'ordre"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 15h18v-2H3v2zm0 4h18v-2H3v2zm0-8h18V9H3v2zm0-6v2h18V5H3z"/></svg></div>
+      <div class="num">${i + 1}</div>
+      <div class="champs">
+        <input data-c="nom" placeholder="Nom" value="${esc(st.nom)}" aria-label="Nom">
+        <input data-c="prononciation" placeholder="Prononciation (${esc(st.nom || "facultatif")})" value="${esc(st.prononciation)}" aria-label="Prononciation">
+        <input class="url" data-c="url" placeholder="https://… url du flux" value="${esc(st.url)}" aria-label="URL du flux">
+        <div class="infos">${voix}<button class="lien" data-flux>${lecture === "f" + i ? "■ arrêter le flux" : "▶ tester le flux"}</button></div>
+      </div>
+      <button class="ico" data-x title="Supprimer">✕</button>`;
+    d.querySelectorAll("input").forEach(inp => inp.oninput = () => {
+      st[inp.dataset.c] = inp.value;
+      if (inp.dataset.c !== "url") delete st.voix_ok;
+      marquer(true);
+    });
+    d.querySelector(".poignee").onpointerdown = e => glisser(e, d);
+    d.querySelector("[data-x]").onclick = () => { if (confirm(`Supprimer « ${st.nom} » ?`)) { stations.splice(i, 1); marquer(true); dessiner(); } };
+    d.querySelector("[data-flux]").onclick = () => jouer(st.url, "f" + i);
+    const v = d.querySelector("[data-voix]"); if (v) v.onclick = () => jouer("/voix/" + st.voix, "v" + i);
+    l.appendChild(d);
+  });
+}
+
+// Glisser-deposer a la souris et au doigt (pointer events : le drag and drop HTML5 ne marche pas au toucher)
+function glisser(e, d) {
+  if (e.button > 0) return;
+  e.preventDefault();
+  const l = $("#liste"), poignee = e.currentTarget;
+  poignee.setPointerCapture(e.pointerId);
+  d.classList.add("glisse"); document.body.classList.add("glisse-en-cours");
+  let defile = 0, dernierY = e.clientY;
+  const placer = y => {
+    let p;
+    // on deplace les voisines et jamais la ligne tenue : la sortir du DOM ferait perdre le pointeur
+    while ((p = d.previousElementSibling) && y < p.getBoundingClientRect().top + p.offsetHeight / 2) d.after(p);
+    while ((p = d.nextElementSibling) && y > p.getBoundingClientRect().top + p.offsetHeight / 2) d.before(p);
+    [...l.children].forEach((r, k) => r.querySelector(".num").textContent = k + 1);
+  };
+  const autoDefil = () => {   // defilement automatique pres des bords de l'ecran
+    const v = dernierY < 70 ? -12 : dernierY > innerHeight - 70 ? 12 : 0;
+    if (v) { scrollBy(0, v); placer(dernierY); }
+    defile = requestAnimationFrame(autoDefil);
+  };
+  defile = requestAnimationFrame(autoDefil);
+  const bouger = ev => { dernierY = ev.clientY; placer(ev.clientY); };
+  const lacher = () => {
+    cancelAnimationFrame(defile);
+    removeEventListener("pointermove", bouger); removeEventListener("pointerup", lacher); removeEventListener("pointercancel", lacher);
+    document.body.classList.remove("glisse-en-cours");
+    const ordre = [...l.children].map(r => Number(r.dataset.i));
+    if (ordre.some((v, k) => v !== k)) {
+      if (lecture) { audio.pause(); lecture = null; }
+      stations = ordre.map(k => stations[k]); marquer(true);
+    }
+    dessiner();
+  };
+  addEventListener("pointermove", bouger); addEventListener("pointerup", lacher); addEventListener("pointercancel", lacher);
+}
+
+function afficherGeneration(g) {
+  const manquantes = [...stations, ...annonces].filter(s => s.voix_ok === false).length;
+  $("#generer").disabled = g.en_cours;
+  $("#etatvoix").textContent = g.en_cours ? "Génération en cours… (quelques secondes par annonce)"
+    : g.code === 0 ? "Génération terminée." : g.code !== null ? "La génération a échoué, voir le journal."
+    : manquantes ? `${manquantes} annonce(s) à générer.` : "Toutes les annonces sont prêtes.";
+  $("#journal").hidden = !g.journal; $("#journal").textContent = g.journal;
+  $("#journal").scrollTop = 1e9;
+}
+
+function charger(e, avecTriple) {
+  stations = e.stations; marquer(false); dessiner();
+  if (avecTriple || !annoncesModifiees) { annonces = e.annonces; marquerAnnonces(false); dessinerAnnonces(); }
+  afficherGeneration(e.generation);
+  if (avecTriple) {
+    $("#uri").value = e.triple.uri;
+    const s = Number(e.triple.debut_s) || 0;
+    $("#debut").value = Math.floor(s / 60) + ":" + String(Math.round(s % 60)).padStart(2, "0");
+    titre();
+  }
+}
+
+async function suivreGeneration() {
+  const e = await api("/api/etat");
+  if (!modifie) { stations = e.stations; dessiner(); }
+  if (!annoncesModifiees) { annonces = e.annonces; dessinerAnnonces(); }
+  afficherGeneration(e.generation);
+  if (e.generation.en_cours) setTimeout(suivreGeneration, 1500);
+}
+
+async function titre() {
+  const q = $("#uri").value.trim(); if (!q) { $("#titre").textContent = ""; return; }
+  try { const r = await api("/api/titre?q=" + encodeURIComponent(q)); $("#titre").textContent = r.titre ? "♪ " + r.titre : r.uri; $("#titre").style.color = ""; }
+  catch (err) { $("#titre").textContent = err.message; $("#titre").style.color = "var(--alerte)"; }
+}
+
+function secondes(t) {
+  t = t.trim(); if (!t) return 0;
+  const m = t.match(/^(\d+):(\d{1,2}(?:\.\d+)?)$/); if (m) return Number(m[1]) * 60 + Number(m[2]);
+  if (/^\d+(\.\d+)?$/.test(t)) return Number(t);
+  throw new Error("Départ : format m:ss ou secondes");
+}
+
+$("#ajouter").onclick = () => { stations.push({nom: "", url: "", prononciation: ""}); marquer(true); dessiner(); $("#liste .station:last-child input").focus(); };
+$("#enregistrer").onclick = async () => {
+  try {
+    const e = await api("/api/stations", {stations});
+    charger(e, false);
+    const manq = e.stations.filter(s => !s.voix_ok).length;
+    toast(manq ? `Enregistré — ${manq} voix à générer` : "Enregistré");
+  } catch (err) { toast(err.message); }
+};
+$("#enr-annonces").onclick = async () => {
+  try {
+    const corps = Object.fromEntries(annonces.map(a => [a.cle, a.texte]));
+    const e = await api("/api/annonces", corps);
+    annonces = e.annonces; marquerAnnonces(false); dessinerAnnonces(); afficherGeneration(e.generation);
+    const manq = annonces.filter(a => !a.voix_ok).length;
+    toast(manq ? `Enregistré — ${manq} voix à générer` : "Enregistré");
+  } catch (err) { toast(err.message); }
+};
+$("#generer").onclick = async () => {
+  if ((modifie || annoncesModifiees) && !confirm("Des modifications ne sont pas enregistrées : les voix seront générées pour la version enregistrée. Continuer ?")) return;
+  try { afficherGeneration((await api("/api/voix", {})).generation); suivreGeneration(); } catch (err) { toast(err.message); }
+};
+$("#triple").onclick = async () => {
+  try { const e = await api("/api/triple", {uri: $("#uri").value, debut_s: secondes($("#debut").value)}); $("#uri").value = e.triple.uri; titre(); toast("Triple appui enregistré"); }
+  catch (err) { toast(err.message); }
+};
+$("#uri").onchange = titre;
+window.onbeforeunload = e => { if (modifie || annoncesModifiees) { e.preventDefault(); return ""; } };
+
+api("/api/etat").then(e => { charger(e, true); if (e.generation.en_cours) suivreGeneration(); }).catch(err => toast(err.message));
+</script>
+</body>
+</html>
+"""
+
+if __name__ == "__main__":
+    print(f"radio-admin sur http://0.0.0.0:{PORT}", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", PORT), Admin).serve_forever()

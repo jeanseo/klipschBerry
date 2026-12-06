@@ -11,7 +11,7 @@ Raspberry Pi 3 B+ branché en USB sur une enceinte Klipsch, qui sert à la fois 
 | Geste | Pi allumé | Pi éteint |
 |---|---|---|
 | appui court | station suivante, annoncée par la voix (la radio démarre 1,5 s après le dernier appui) ; si la radio est arrêtée, reprise de la dernière station | démarre le Pi, puis « Radio prête » |
-| triple appui rapide | coupe la radio ou Spotify et lance *Le Paraguay n'est plus ce qu'il était* (Michel Sardou) sur Spotify, à partir de 0:38 | |
+| triple appui rapide | coupe la radio ou Spotify et lance le morceau Spotify choisi dans l'interface web (par défaut *Le Paraguay n'est plus ce qu'il était*, Michel Sardou, à partir de 0:38) | |
 | maintien 1 s | « Radio arrêtée » | |
 | maintien 5 s | « Extinction », puis arrêt propre du Pi | |
 
@@ -34,6 +34,19 @@ Le GPIO3 est la seule broche qui peut rallumer un Pi 3 arrêté. L'I2C doit donc
  pin 9  GND    ● ●  pin 10    ◄── bouton
 ```
 
+## Interface web
+
+**http://jean-klipsch.local** (ou http://192.168.1.37), depuis le réseau local :
+
+- ajouter, supprimer, renommer et réordonner les stations, modifier l'url des flux, la prononciation (texte lu à la place du nom), tester un flux dans le navigateur ;
+- modifier les annonces système (« Radio arrêtée », « Radio prête », « Extinction ») ;
+- générer les annonces vocales manquantes et les écouter ;
+- choisir le morceau du triple appui (lien `open.spotify.com`, URI `spotify:…` ou identifiant ; morceau, album ou playlist) et la seconde de départ.
+
+`radio-bouton` relit `stations.tsv` et `config.json` à chaque appui : rien à redémarrer. Toutes les annonces sont nommées d'après le texte lu (`st-<sha1>.wav`), donc réordonner ne demande pas de régénérer. L'interface n'a pas de mot de passe : ne pas l'exposer hors du réseau local.
+
+Après des modifications faites dans l'interface, `./pull.sh` les rapatrie dans le dépôt. `./deploy.sh` refuse d'écraser des modifications non rapatriées (sauf `--force`).
+
 ## Contenu du dépôt
 
 Les fichiers sont rangés au même endroit que sur le Pi : `home/` correspond à `~`, et `etc/` à `/etc`.
@@ -41,11 +54,14 @@ Les fichiers sont rangés au même endroit que sur le Pi : `home/` correspond à
 | Fichier | Rôle |
 |---|---|
 | `home/.local/bin/radio-bouton` | lit le bouton, pilote MPD, se coordonne avec Spotify (service `radio-bouton.service`) |
-| `home/.local/bin/radio-voix` | génère les annonces `.wav` avec Piper à partir de `stations.tsv` |
+| `home/.local/bin/radio-voix` | génère les annonces `.wav` manquantes avec Piper à partir de `stations.tsv` (`--tout` : toutes) |
+| `home/.local/bin/radio-admin` | interface web d'administration, port 80 (service `radio-admin.service`) |
+| `etc/sysctl.d/50-radio-admin.conf` | autorise les services utilisateur à écouter sur le port 80 |
 | `home/.local/bin/soloist-update` | met à jour Soloist (ses builds expirent au bout de 90 jours), lancé chaque semaine par `soloist-update.timer` |
 | `home/.local/share/radio-bouton/stations.tsv` | les stations, dans l'ordre du cycle : `nom<TAB>url[<TAB>prononciation]` ; la 3ᵉ colonne, facultative, est le texte lu par la voix à la place du nom (ex. « Fip Grouve ») |
 | `home/.config/mpd/mpd.conf` | MPD en service utilisateur, sortie PipeWire, port 6600 |
-| `home/.config/systemd/user/*.service` | services utilisateur : `radio-bouton`, `soloist`, `soloist-update` |
+| `home/.local/share/radio-bouton/config.json` | morceau Spotify du triple appui (`triple` : `uri`, `debut_s`) et textes des annonces système (`annonces` : `arret`, `pret`, `extinction`) |
+| `home/.config/systemd/user/*.service` | services utilisateur : `radio-bouton`, `radio-admin`, `soloist`, `soloist-update` |
 | `etc/udev/rules.d/90-klipsch.rules` | crée l'unité `dev-klipsch.device` quand l'enceinte USB apparaît, et lance `soloist` |
 | `deploy.sh` | envoie le dépôt sur le Pi et redémarre `mpd` et `radio-bouton` |
 | `pull.sh` | recopie dans le dépôt les fichiers modifiés directement sur le Pi |
@@ -62,12 +78,12 @@ Tous sont recréés lors de l'installation.
 ## Utilisation au quotidien
 
 ```sh
-./deploy.sh            # après une modification dans le dépôt
-./deploy.sh --voix     # idem, et régénère les annonces (après un changement de stations.tsv)
-./pull.sh && git diff  # après une modification faite directement sur le Pi
+./deploy.sh            # après une modification dans le dépôt (génère aussi les annonces manquantes)
+./deploy.sh --voix     # idem, en régénérant toutes les annonces
+./pull.sh && git diff  # après une modification faite sur le Pi ou dans l'interface web
 ```
 
-Pour ajouter une station, ajoute une ligne `Nom<TAB>url` dans `stations.tsv` puis lance `./deploy.sh --voix`. Pour changer de voix, lance sur le Pi `radio-voix fr_FR-tom-medium`.
+Pour ajouter une station, le plus simple est l'interface web ; sinon ajoute une ligne `Nom<TAB>url` dans `stations.tsv` puis lance `./deploy.sh`. Pour changer de voix, lance sur le Pi `radio-voix --tout fr_FR-tom-medium`.
 
 Les journaux des services ne sont pas conservés sur le disque. Pour les consulter :
 
@@ -100,7 +116,7 @@ Ces étapes ont été écrites pour Raspberry Pi OS basé sur Debian 13 (trixie)
 6. **Activation des services** :
    ```sh
    systemctl --user daemon-reload
-   systemctl --user enable --now mpd.service radio-bouton.service soloist.service soloist-update.timer
+   systemctl --user enable --now mpd.service radio-bouton.service radio-admin.service soloist.service soloist-update.timer
    ```
 
 Le nom de la sortie audio (`alsa_output.usb-Actions_USB_HID___Audio_Source_ACTIONS-DEV-SN0-01.analog-stereo`) et les identifiants USB `10d6:dd00` de la règle udev sont propres à cette enceinte. Avec une autre enceinte, adapte-les dans `soloist.service`, `90-klipsch.rules` et `radio-bouton` (fonction `annoncer_pret`).

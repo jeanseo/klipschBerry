@@ -1,16 +1,26 @@
 #!/bin/sh
-# Regenere les annonces vocales du bouton radio avec Piper.
-# Usage : radio-voix [voix]   (defaut : fr_FR-siwis-medium)
+# Genere les annonces vocales du bouton radio avec Piper.
+# Usage : radio-voix [--tout] [voix]   (defaut : fr_FR-siwis-medium)
+#   Seules les annonces manquantes sont generees ; --tout les regenere toutes
+#   (a utiliser apres un changement de voix).
+# Chaque annonce (stations et annonces systeme) s'appelle st-<sha1 du texte, 12 car.>.wav :
+# changer l'ordre des stations ne demande donc pas de regeneration.
 set -e
+TOUT=0
+[ "$1" = "--tout" ] && { TOUT=1; shift; }
 VOIX="${1:-fr_FR-siwis-medium}"
 BASE="$HOME/.local/share/radio-bouton"
 MODELES="$HOME/.local/share/piper-voix"
 PIPER="$HOME/.local/share/piper-venv/bin/piper"
 SILENCE=0.5   # secondes de silence en tete : laisse l'enceinte USB se reveiller
 
+mkdir -p "$BASE/voix" "$MODELES"
 [ -f "$MODELES/$VOIX.onnx" ] || (cd "$MODELES" && "$HOME/.local/share/piper-venv/bin/python" -m piper.download_voices "$VOIX")
 
-dire() { # dire <fichier> <texte>
+dire() { # dire <fichier sans .wav> <texte>
+    if [ "$TOUT" = 0 ] && [ -f "$BASE/voix/$1.wav" ]; then
+        return
+    fi
     printf '%s' "$2" | "$PIPER" -m "$MODELES/$VOIX.onnx" -f "$BASE/voix/$1.tmp.wav"
     python3 - "$BASE/voix/$1.tmp.wav" "$SILENCE" <<'EOF'
 import sys, wave
@@ -26,13 +36,40 @@ EOF
     echo "$1 : $2"
 }
 
-i=0
-# stations.tsv : nom<TAB>url[<TAB>prononciation]  (prononciation : texte lu a la place du nom)
-while IFS="	" read -r nom url prononciation; do
-    [ -n "$nom" ] || continue
-    dire "$i" "${prononciation:-$nom}"
-    i=$((i + 1))
-done < "$BASE/stations.tsv"
-dire arret "Radio arrêtée"
-dire pret "Radio prête"
-dire extinction "Extinction"
+cle() { printf '%s' "$1" | sha1sum | cut -c1-12; }
+
+# Textes a dire : stations (prononciation, sinon nom) puis annonces systeme de config.json
+TEXTES=$(python3 - "$BASE" <<'PY'
+import json, sys
+from pathlib import Path
+base = Path(sys.argv[1])
+for ligne in (base / "stations.tsv").read_text().splitlines():
+    c = ligne.split("\t") + ["", ""]
+    if c[0].strip():
+        print((c[2].strip() or c[0]).strip())
+try:
+    annonces = json.loads((base / "config.json").read_text()).get("annonces", {})
+except Exception:
+    annonces = {}
+defaut = {"arret": "Radio arrêtée", "pret": "Radio prête", "extinction": "Extinction"}
+for cle, texte in defaut.items():
+    print((annonces.get(cle) or texte).strip())
+PY
+)
+
+GARDER=""
+while IFS= read -r texte; do
+    [ -n "$texte" ] || continue
+    f="st-$(cle "$texte")"
+    GARDER="$GARDER $f.wav"
+    dire "$f" "$texte"
+done <<FIN
+$TEXTES
+FIN
+
+# annonces qui ne correspondent plus a aucun texte
+for f in "$BASE"/voix/*.wav; do
+    [ -e "$f" ] || continue
+    case " $GARDER " in *" $(basename "$f") "*) ;; *) rm -f "$f"; echo "supprime : $(basename "$f")" ;; esac
+done
+echo "voix a jour"
