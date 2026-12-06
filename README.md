@@ -39,7 +39,7 @@ Le GPIO3 est la seule broche qui peut rallumer un Pi 3 arrêté. L'I2C doit donc
 
 **http://jean-klipsch.local** (ou http://192.168.1.37), depuis le réseau local :
 
-- ajouter, supprimer, renommer et réordonner les stations, modifier l'url des flux, la prononciation (texte lu à la place du nom), tester un flux dans le navigateur ;
+- ajouter, supprimer, renommer et réordonner les stations, régler leur volume, modifier l'url des flux, la prononciation (texte lu à la place du nom), tester un flux dans le navigateur ;
 - modifier les annonces système (« Radio arrêtée », « Radio prête », « Extinction ») ;
 - générer les annonces vocales manquantes et les écouter ;
 - connecter l'API Spotify et choisir la playlist du double appui ;
@@ -104,8 +104,9 @@ Les fichiers sont rangés au même endroit que sur le Pi : `home/` correspond à
 | `etc/rpi/swap.conf.d/90-klipsch.conf` | swap en RAM seulement (zram), sans fichier sur la carte SD |
 | `etc/cloud/cloud-init.disabled` | désactive cloud-init après l'installation |
 | `home/.local/bin/soloist-update` | met à jour Soloist (ses builds expirent au bout de 90 jours), lancé chaque semaine par `soloist-update.timer` |
-| `home/.local/share/radio-bouton/stations.tsv` | les stations, dans l'ordre du cycle : `nom<TAB>url[<TAB>prononciation]` ; la 3ᵉ colonne, facultative, est le texte lu par la voix à la place du nom (ex. « Fip Grouve ») |
-| `home/.config/mpd/mpd.conf` | MPD en service utilisateur, sortie PipeWire, port 6600 |
+| `home/.local/share/radio-bouton/stations.tsv` | les stations, dans l'ordre du cycle : `nom<TAB>url[<TAB>prononciation[<TAB>volume]]` ; la prononciation est le texte lu par la voix à la place du nom (ex. « Fip Grouve »), le volume est en % du maximum (60 par défaut, à peu près l'ancien niveau) |
+| `home/.config/mpd/mpd.conf` | MPD en service utilisateur, sortie PipeWire, port 6600, volume logiciel (volume par station) |
+| `home/.config/wireplumber/wireplumber.conf.d/90-klipsch-mpd.conf` | le flux de MPD sort toujours à 100 % dans PipeWire, sans reprendre le volume mémorisé pour les flux « musique » (partagé avec Spotify) ; après modification, redémarrer `wireplumber` puis `mpd` (MPD garde en mémoire le dernier volume imposé) |
 | `home/.local/share/radio-bouton/config.json` | morceau Spotify du triple appui (`triple` : `uri`, `debut_s`), textes des annonces système (`annonces`), playlist du double appui (`double`), délai de l'arrêt automatique (`arret_auto_min`) |
 | `home/.config/systemd/user/*.service` | services utilisateur : `radio-bouton`, `radio-admin`, `soloist`, `soloist-update` |
 | `etc/udev/rules.d/90-klipsch.rules` | crée l'unité `dev-klipsch.device` quand l'enceinte USB apparaît, et lance `soloist` |

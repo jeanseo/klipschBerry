@@ -121,12 +121,22 @@ def stopper():
     voulu = False
     mpc("stop")
 
+VOLUME_DEFAUT = 60   # % du mixer logiciel de MPD ; ~ l'ancien niveau (courbe exponentielle de MPD)
+
+def volume_station(station):
+    """4e colonne de stations.tsv : volume de la station en % (60 par defaut)."""
+    try:
+        return max(0, min(100, int(station[3])))
+    except (IndexError, ValueError):
+        return VOLUME_DEFAUT
+
 def lancer():
     global voulu
     with verrou:
-        nom, url = STATIONS[index][:2]   # 3e colonne facultative : prononciation
+        nom, url = STATIONS[index][:2]   # colonnes facultatives : prononciation, volume
         if voix:
             voix.wait()
+        mpc("volume", str(volume_station(STATIONS[index])))   # mixer logiciel de MPD
         mpc("clear"); mpc("add", url.strip()); mpc("play")
         ETAT.write_text(str(index))
         voulu = True

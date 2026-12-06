@@ -36,6 +36,7 @@ RADIO_VOIX = Path.home() / ".local/bin/radio-voix"
 TRIPLE_DEFAUT = {"uri": "spotify:track:249mprlF9YymTRuj65bRL5", "debut_s": 38}
 ANNONCES_DEFAUT, ANNONCES_LIBELLES = rc.ANNONCES_DEFAUT, rc.ANNONCES_LIBELLES
 
+VOLUME_DEFAUT = 60   # meme valeur que radio-bouton
 verrou = threading.Lock()
 generation = {"en_cours": False, "journal": "", "code": None}
 titres = {}   # cache uri -> titre Spotify
@@ -70,8 +71,12 @@ def lire_stations():
     for ligne in STATIONS.read_text().splitlines():
         if not ligne.strip():
             continue
-        c = ligne.split("\t") + ["", ""]
-        st = {"nom": c[0].strip(), "url": c[1].strip(), "prononciation": c[2].strip()}
+        c = ligne.split("\t") + ["", "", ""]
+        try:
+            volume = max(0, min(100, int(c[3])))
+        except ValueError:
+            volume = VOLUME_DEFAUT
+        st = {"nom": c[0].strip(), "url": c[1].strip(), "prononciation": c[2].strip(), "volume": volume}
         st["voix"] = fichier_voix(texte_lu(st))
         st["voix_ok"] = (VOIX / st["voix"]).exists()
         stations.append(st)
@@ -87,10 +92,20 @@ def ecrire_stations(stations):
             raise ValueError("une station n'a pas de nom")
         if not re.match(r"^https?://\S+$", url):
             raise ValueError(f"url invalide pour « {nom} »")
-        propre.append((nom, url, pron if pron and pron != nom else ""))
+        try:
+            volume = int(st.get("volume", VOLUME_DEFAUT))
+        except (TypeError, ValueError):
+            raise ValueError(f"volume invalide pour « {nom} »")
+        if not 0 <= volume <= 100:
+            raise ValueError(f"volume de « {nom} » entre 0 et 100")
+        propre.append([nom, url, pron if pron and pron != nom else "", str(volume)])
     if not propre:
         raise ValueError("il faut au moins une station")
-    ecrire(STATIONS, "".join("\t".join(s if s[2] else s[:2]) + "\n" for s in propre))
+    def ligne(c):   # colonnes vides en fin de ligne omises
+        while c and not c[-1]:
+            c = c[:-1]
+        return "\t".join(c) + "\n"
+    ecrire(STATIONS, "".join(ligne(s) for s in propre))
     PLAYLIST.parent.mkdir(parents=True, exist_ok=True)
     ecrire(PLAYLIST, "".join(s[1] + "\n" for s in propre))
 
@@ -402,6 +417,9 @@ button:disabled{opacity:.4;cursor:default}
 button.prim{background:var(--accent);color:var(--accent-txt);border-color:var(--accent);font-weight:600}
 .ico{width:34px;height:30px;padding:0;display:grid;place-items:center}
 .lien{border:0;background:none;color:var(--accent);padding:0;text-decoration:underline;font-size:13px}
+.vol{display:flex;align-items:center;gap:6px;margin-right:6px}
+.vol input{width:110px;padding:0;accent-color:var(--accent)}
+.vol span{min-width:38px;font-variant-numeric:tabular-nums;color:var(--texte)}
 .badge-ok{color:var(--ok)}.badge-non{color:var(--alerte)}
 pre{background:var(--champ);border:1px solid var(--bord);border-radius:7px;padding:8px;max-height:180px;overflow:auto;font-size:12px;white-space:pre-wrap;margin:10px 0 0}
 .ligne{display:flex;gap:8px;flex-wrap:wrap;align-items:end}
@@ -620,10 +638,14 @@ function dessiner() {
         <input data-c="nom" placeholder="Nom" value="${esc(st.nom)}" aria-label="Nom">
         <input data-c="prononciation" placeholder="Prononciation (${esc(st.nom || "facultatif")})" value="${esc(st.prononciation)}" aria-label="Prononciation">
         <input class="url" data-c="url" placeholder="https://… url du flux" value="${esc(st.url)}" aria-label="URL du flux">
-        <div class="infos">${voix}<button class="lien" data-flux>${lecture === "f" + i ? "■ arrêter le flux" : "▶ tester le flux"}</button></div>
+        <div class="infos"><label class="vol" title="Volume de la station (100 % = maximum ; 60 % ≈ ancien niveau)">Volume
+          <input type="range" min="10" max="100" step="5" data-vol value="${st.volume ?? 60}"><span data-volv>${st.volume ?? 60} %</span></label>
+          ${voix}<button class="lien" data-flux>${lecture === "f" + i ? "■ arrêter le flux" : "▶ tester le flux"}</button></div>
       </div>
       <button class="ico" data-x title="Supprimer">✕</button>`;
-    d.querySelectorAll("input").forEach(inp => inp.oninput = () => {
+    const vol = d.querySelector("[data-vol]");
+    vol.oninput = () => { st.volume = Number(vol.value); d.querySelector("[data-volv]").textContent = vol.value + " %"; marquer(true); };
+    d.querySelectorAll("input[data-c]").forEach(inp => inp.oninput = () => {
       st[inp.dataset.c] = inp.value;
       if (inp.dataset.c !== "url") delete st.voix_ok;
       marquer(true);
@@ -735,7 +757,7 @@ function secondes(t) {
   throw new Error("Départ : format m:ss ou secondes");
 }
 
-$("#ajouter").onclick = () => { stations.push({nom: "", url: "", prononciation: ""}); marquer(true); dessiner(); $("#liste .station:last-child input").focus(); };
+$("#ajouter").onclick = () => { stations.push({nom: "", url: "", prononciation: "", volume: 60}); marquer(true); dessiner(); $("#liste .station:last-child input").focus(); };
 $("#enregistrer").onclick = async () => {
   try {
     const e = await api("/api/stations", {stations});
