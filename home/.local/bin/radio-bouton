@@ -53,7 +53,7 @@ def annoncer(fichier):
 
 def lancer():
     with verrou:
-        nom, url = STATIONS[index]
+        nom, url = STATIONS[index][:2]   # 3e colonne facultative : prononciation
         if voix:
             voix.wait()
         mpc("clear"); mpc("add", url.strip()); mpc("play")

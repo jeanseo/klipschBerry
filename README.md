@@ -42,7 +42,7 @@ Les fichiers sont rangés au même endroit que sur le Pi : `home/` correspond à
 | `home/.local/bin/radio-bouton` | lit le bouton, pilote MPD, se coordonne avec Spotify (service `radio-bouton.service`) |
 | `home/.local/bin/radio-voix` | génère les annonces `.wav` avec Piper à partir de `stations.tsv` |
 | `home/.local/bin/soloist-update` | met à jour Soloist (ses builds expirent au bout de 90 jours), lancé chaque semaine par `soloist-update.timer` |
-| `home/.local/share/radio-bouton/stations.tsv` | les stations, dans l'ordre du cycle : `nom<TAB>url` |
+| `home/.local/share/radio-bouton/stations.tsv` | les stations, dans l'ordre du cycle : `nom<TAB>url[<TAB>prononciation]` ; la 3ᵉ colonne, facultative, est le texte lu par la voix à la place du nom (ex. « Fip Grouve ») |
 | `home/.config/mpd/mpd.conf` | MPD en service utilisateur, sortie PipeWire, port 6600 |
 | `home/.config/systemd/user/*.service` | services utilisateur : `radio-bouton`, `soloist`, `soloist-update` |
 | `etc/udev/rules.d/90-klipsch.rules` | crée l'unité `dev-klipsch.device` quand l'enceinte USB apparaît, et lance `soloist` |
