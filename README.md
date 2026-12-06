@@ -43,6 +43,7 @@ Le GPIO3 est la seule broche qui peut rallumer un Pi 3 arrêté. L'I2C doit donc
 - modifier les annonces système (« Radio arrêtée », « Radio prête », « Extinction ») ;
 - générer les annonces vocales manquantes et les écouter ;
 - connecter l'API Spotify et choisir la playlist du double appui ;
+- délai de l'**arrêt automatique** quand l'enceinte est éteinte ;
 - onglet **Journal** : messages des services (`radio-bouton`, `radio-admin`, `soloist`, `mpd`, `soloist-update`) depuis le démarrage du Pi, avec leur état, un filtre et l'actualisation automatique ;
 - choisir le morceau du triple appui (lien `open.spotify.com`, URI `spotify:…` ou identifiant ; morceau, album ou playlist) et la seconde de départ.
 
@@ -67,6 +68,18 @@ L'ajout passe par l'API web Spotify, qui demande une app développeur (gratuite,
 
 Les jetons sont dans `~/.local/share/radio-bouton/spotify-auth.json` sur le Pi (hors dépôt).
 
+## Économie d'énergie
+
+- **Arrêt automatique** : `radio-bouton` éteint le Pi quand l'enceinte USB est absente (enceinte éteinte) depuis `arret_auto_min` minutes (`config.json`, 60 par défaut, 0 = jamais, réglable dans l'interface web). Un appui sur le bouton le rallume. Pendant l'arrêt, la Klipsch n'apparaît plus dans Spotify et l'interface web est inaccessible.
+- **Bluetooth et sortie jack désactivés** dans `/boot/firmware/config.txt` (fichier système, non géré par `deploy.sh`) ; le service `bluetooth` est désactivé :
+
+  ```
+  dtparam=audio=off
+  dtoverlay=disable-bt
+  ```
+
+  La version d'origine est sauvegardée sur le Pi dans `/boot/firmware/config.txt.avant-economie`.
+
 ## Contenu du dépôt
 
 Les fichiers sont rangés au même endroit que sur le Pi : `home/` correspond à `~`, et `etc/` à `/etc`.
@@ -81,7 +94,7 @@ Les fichiers sont rangés au même endroit que sur le Pi : `home/` correspond à
 | `home/.local/bin/soloist-update` | met à jour Soloist (ses builds expirent au bout de 90 jours), lancé chaque semaine par `soloist-update.timer` |
 | `home/.local/share/radio-bouton/stations.tsv` | les stations, dans l'ordre du cycle : `nom<TAB>url[<TAB>prononciation]` ; la 3ᵉ colonne, facultative, est le texte lu par la voix à la place du nom (ex. « Fip Grouve ») |
 | `home/.config/mpd/mpd.conf` | MPD en service utilisateur, sortie PipeWire, port 6600 |
-| `home/.local/share/radio-bouton/config.json` | morceau Spotify du triple appui (`triple` : `uri`, `debut_s`) textes des annonces système (`annonces`) et playlist du double appui (`double`) |
+| `home/.local/share/radio-bouton/config.json` | morceau Spotify du triple appui (`triple` : `uri`, `debut_s`), textes des annonces système (`annonces`), playlist du double appui (`double`), délai de l'arrêt automatique (`arret_auto_min`) |
 | `home/.config/systemd/user/*.service` | services utilisateur : `radio-bouton`, `radio-admin`, `soloist`, `soloist-update` |
 | `etc/udev/rules.d/90-klipsch.rules` | crée l'unité `dev-klipsch.device` quand l'enceinte USB apparaît, et lance `soloist` |
 | `deploy.sh` | envoie le dépôt sur le Pi et redémarre `mpd` et `radio-bouton` |

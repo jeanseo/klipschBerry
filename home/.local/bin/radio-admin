@@ -193,6 +193,7 @@ class Admin(BaseHTTPRequestHandler):
         spotify = {"connecte": bool(auth.get("refresh_token")), "nom": auth.get("nom", ""),
                    "client_id": auth.get("client_id") or connexion.get("client_id", ""), "redirect": rc.REDIRECT}
         return {"stations": lire_stations(), "annonces": lire_annonces(cfg), "triple": triple,
+                "arret_auto_min": cfg.get("arret_auto_min", 60),
                 "double": cfg.get("double", {}), "spotify": spotify, "generation": generation}
 
     def do_GET(self):
@@ -283,6 +284,13 @@ class Admin(BaseHTTPRequestHandler):
                     if not re.fullmatch(r"[A-Za-z0-9]{22}", pid):
                         raise ValueError("playlist invalide")
                     cfg["double"] = {"playlist_id": pid, "playlist_nom": str(donnees.get("playlist_nom", ""))[:200]}
+                    ecrire(CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+                elif chemin == "/api/veille":
+                    minutes = int(donnees.get("minutes"))
+                    if not 0 <= minutes <= 1440:
+                        raise ValueError("durée entre 0 et 1440 minutes")
+                    cfg = lire_config()
+                    cfg["arret_auto_min"] = minutes
                     ecrire(CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
                 elif chemin == "/api/voix":
                     if not generation["en_cours"]:
@@ -472,6 +480,16 @@ pre{background:var(--champ);border:1px solid var(--bord);border-radius:7px;paddi
   </div>
   <div id="titre" class="titre"></div>
 </section>
+
+<section>
+  <div class="tete"><h2>Arrêt automatique</h2></div>
+  <p class="aide">Quand l'enceinte est éteinte depuis ce délai, le Pi s'arrête pour économiser l'énergie.
+    Un appui sur le bouton le rallume (environ 30 s). Entre-temps, la Klipsch n'apparaît plus dans Spotify.</p>
+  <div class="ligne">
+    <label style="width:200px">Délai (minutes, 0 = jamais)<input id="veille" type="number" min="0" max="1440" step="5"></label>
+    <button id="enr-veille" class="prim">Enregistrer</button>
+  </div>
+</section>
 </div>
 </main>
 <div id="toast"></div>
@@ -615,6 +633,7 @@ function charger(e, avecTriple) {
   afficherGeneration(e.generation);
   if (avecTriple) {
     afficherSpotify(e);
+    $("#veille").value = e.arret_auto_min;
     $("#uri").value = e.triple.uri;
     const s = Number(e.triple.debut_s) || 0;
     $("#debut").value = Math.floor(s / 60) + ":" + String(Math.round(s % 60)).padStart(2, "0");
@@ -670,6 +689,11 @@ $("#triple").onclick = async () => {
   catch (err) { toast(err.message); }
 };
 $("#uri").onchange = titre;
+$("#enr-veille").onclick = async () => {
+  try { const e = await api("/api/veille", {minutes: Number($("#veille").value)}); $("#veille").value = e.arret_auto_min;
+        toast(e.arret_auto_min ? `Arrêt après ${e.arret_auto_min} min sans enceinte` : "Arrêt automatique désactivé"); }
+  catch (err) { toast(err.message); }
+};
 
 // --- onglets et journal
 let lignesJournal = [], minuterieJournal = null;
