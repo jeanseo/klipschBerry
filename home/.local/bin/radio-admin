@@ -5,6 +5,7 @@
 - generation des annonces vocales (radio-voix, seulement les manquantes)
 - annonces systeme (arret, demarrage, extinction, double appui) et morceau Spotify du triple appui (config.json)
 - connexion a l'API Spotify (PKCE) et playlist du double appui
+- etat de Spotify Soloist (expiration du build, derniere mise a jour), alerte si besoin
 - onglet Journal : messages des services depuis le demarrage du Pi (journal systeme,
   lisible grace au groupe adm)
 
@@ -13,6 +14,8 @@ Pas d'authentification : a n'exposer que sur le reseau local.
 """
 import json
 import os
+import time
+from datetime import datetime
 import re
 import subprocess
 import threading
@@ -145,6 +148,54 @@ def journal(service, n):
     lignes.reverse()   # plus recent en premier
     return lignes
 
+SOLOIST_DUREE_J = 90      # les builds de Soloist expirent 90 jours apres leur compilation
+SOLOIST_ALERTE_J = 14     # alerte quand il reste moins de 14 jours
+
+def date_systemd(v):
+    """« Sun 2026-12-06 16:42:31 CET » -> secondes depuis 1970 (heure locale)."""
+    try:
+        return datetime.strptime(" ".join(v.split()[1:3]), "%Y-%m-%d %H:%M:%S").timestamp()
+    except (ValueError, IndexError):
+        return None
+
+def proprietes(unite, *props):
+    r = subprocess.run(["systemctl", "--user", "show", unite, *[f"-p{x}" for x in props]],
+                       capture_output=True, text=True, timeout=10).stdout
+    return dict(l.split("=", 1) for l in r.splitlines() if "=" in l)
+
+def etat_soloist():
+    e = {"version": "", "build": None, "expire": None, "jours": None}
+    try:
+        v = subprocess.run(["/usr/local/bin/soloist", "--version"], capture_output=True, text=True, timeout=10).stdout.strip()
+        e["version"] = v.split(" (")[0]
+        m = re.search(r"build (\d{9,})", v)
+        if m:
+            e["build"] = int(m.group(1))
+            e["expire"] = e["build"] + SOLOIST_DUREE_J * 86400
+            e["jours"] = int((e["expire"] - time.time()) // 86400)
+    except (OSError, subprocess.SubprocessError) as err:
+        e["version"] = f"introuvable ({err})"
+    try:
+        e["maj"] = json.loads((BASE / "soloist-update.json").read_text())
+    except (OSError, ValueError):
+        e["maj"] = None
+    try:
+        t = proprietes("soloist-update.timer", "NextElapseUSecRealtime", "LastTriggerUSec")
+        e["prochaine"] = date_systemd(t.get("NextElapseUSecRealtime", ""))
+        e["derniere"] = date_systemd(t.get("LastTriggerUSec", ""))
+        e["en_cours"] = proprietes("soloist-update.service", "ActiveState").get("ActiveState") == "activating"
+    except (OSError, subprocess.SubprocessError):
+        e.update(prochaine=None, derniere=None, en_cours=False)
+    alertes = []
+    if e["jours"] is not None and e["jours"] < SOLOIST_ALERTE_J:
+        alertes.append(f"Soloist expire dans {e['jours']} jour(s)" if e["jours"] >= 0 else "Soloist a expiré : Spotify Connect ne fonctionne plus")
+    if e["maj"] and not e["maj"].get("ok"):
+        alertes.append(f"La dernière mise à jour de Soloist a échoué ({e['maj'].get('message', '')})")
+    if not e["build"]:
+        alertes.append("Version de Soloist illisible")
+    e["alertes"] = alertes
+    return e
+
 def etat_services():
     r = subprocess.run(["systemctl", "--user", "is-active", *[f"{sv}.service" for sv in SERVICES]],
                        capture_output=True, text=True, timeout=10)
@@ -210,6 +261,8 @@ class Admin(BaseHTTPRequestHandler):
                 return self.repondre(200, {"lignes": journal(service, n), "services": etat_services()})
             except (OSError, subprocess.SubprocessError) as e:
                 return self.repondre(500, {"erreur": f"journal illisible : {e}"})
+        if chemin == "/api/soloist":
+            return self.repondre(200, etat_soloist())
         if chemin == "/api/etat":
             return self.repondre(200, self.etat())
         if chemin == "/api/titre":
@@ -292,6 +345,9 @@ class Admin(BaseHTTPRequestHandler):
                     cfg = lire_config()
                     cfg["arret_auto_min"] = minutes
                     ecrire(CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+                elif chemin == "/api/soloist/maj":
+                    subprocess.run(["systemctl", "--user", "start", "--no-block", "soloist-update.service"], timeout=10)
+                    return self.repondre(200, etat_soloist())
                 elif chemin == "/api/voix":
                     if not generation["en_cours"]:
                         generation["en_cours"] = True
@@ -362,6 +418,14 @@ pre{background:var(--champ);border:1px solid var(--bord);border-radius:7px;paddi
 .pastille{font-size:12px;border:1px solid var(--bord);border-radius:99px;padding:2px 9px;color:var(--doux)}
 .pastille.active{color:var(--ok);border-color:var(--ok)}
 .pastille.failed{color:var(--alerte);border-color:var(--alerte)}
+.alertes{background:color-mix(in srgb,var(--alerte) 12%,var(--carte));border:1px solid var(--alerte);color:var(--texte);border-radius:10px;padding:10px 14px;margin:12px 0 0;font-size:14px}
+.alertes a{color:var(--accent)}
+.alertes div::before{content:"⚠ ";color:var(--alerte)}
+.infos-soloist{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;margin:0;font-size:14px}
+.infos-soloist dt{color:var(--doux)}
+.infos-soloist dd{margin:0}
+.infos-soloist .mauvais{color:var(--alerte);font-weight:600}
+.infos-soloist .bon{color:var(--ok)}
 .journal{font:12.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;border:1px solid var(--bord);border-radius:8px;background:var(--champ);max-height:65vh;overflow:auto}
 .journal .l{display:grid;grid-template-columns:auto auto 1fr;gap:10px;padding:3px 10px;border-top:1px solid var(--bord)}
 .journal .l:first-child{border-top:0}
@@ -385,12 +449,21 @@ pre{background:var(--champ);border:1px solid var(--bord);border-radius:7px;paddi
 <body>
 <main>
 <h1>Radio Klipsch</h1>
+<div id="alertes" class="alertes" hidden></div>
 <nav class="onglets" role="tablist">
   <a href="#reglages" role="tab" data-onglet="reglages">Réglages</a>
   <a href="#journal" role="tab" data-onglet="journal">Journal</a>
 </nav>
 
 <div id="onglet-journal" hidden>
+<section>
+  <div class="tete">
+    <h2>Spotify Soloist</h2>
+    <button id="so-maj">Mettre à jour maintenant</button>
+  </div>
+  <dl id="soloist" class="infos-soloist"></dl>
+</section>
+
 <section>
   <div class="tete">
     <h2>Messages des services</h2>
@@ -703,6 +776,7 @@ function montrerOnglet() {
   $("#onglet-journal").hidden = o !== "journal"; $("#onglet-reglages").hidden = o !== "reglages";
   clearTimeout(minuterieJournal);
   if (o === "journal") chargerJournal();
+  chargerSoloist();
 }
 function heure(ms) {
   const d = new Date(ms), aujourdhui = new Date().toDateString() === d.toDateString();
@@ -724,6 +798,27 @@ async function chargerJournal() {
   } catch (err) { toast(err.message); }
   if ($("#j-auto").checked && location.hash === "#journal") minuterieJournal = setTimeout(chargerJournal, 4000);
 }
+function date(s) { return s ? new Date(s * 1000).toLocaleString("fr-FR", {dateStyle: "medium", timeStyle: "short"}) : "—"; }
+async function chargerSoloist() {
+  try {
+    const e = await api("/api/soloist");
+    const al = $("#alertes"); al.hidden = !e.alertes.length;
+    al.innerHTML = e.alertes.map(a => `<div>${esc(a)}${location.hash === "#journal" ? "" : ' — <a href="#journal">détails</a>'}</div>`).join("");
+    const j = e.jours, cls = j === null ? "" : j < 14 ? "mauvais" : "bon";
+    const m = e.maj;
+    $("#soloist").innerHTML = `
+      <dt>Version</dt><dd>${esc(e.version || "—")}</dd>
+      <dt>Compilée le</dt><dd>${date(e.build)}</dd>
+      <dt>Expire le</dt><dd class="${cls}">${date(e.expire)}${j === null ? "" : j >= 0 ? ` (dans ${j} jours)` : " (expirée)"}</dd>
+      <dt>Dernière mise à jour</dt><dd class="${m && !m.ok ? "mauvais" : ""}">${m ? `${date(m.date)} : ${esc(m.message)}` : e.derniere ? `${date(e.derniere)} (résultat non enregistré)` : "—"}</dd>
+      <dt>Prochaine vérification</dt><dd>${e.en_cours ? "en cours…" : date(e.prochaine)}</dd>`;
+    $("#so-maj").disabled = e.en_cours;
+    if (e.en_cours) setTimeout(chargerSoloist, 3000);
+  } catch (err) { toast(err.message); }
+}
+$("#so-maj").onclick = async () => {
+  try { await api("/api/soloist/maj", {}); toast("Mise à jour lancée"); chargerSoloist(); } catch (err) { toast(err.message); }
+};
 $("#j-service").onchange = chargerJournal;
 $("#j-auto").onchange = chargerJournal;
 $("#j-filtre").oninput = dessinerJournal;

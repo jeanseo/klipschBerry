@@ -14,6 +14,7 @@ Le Pi s'eteint aussi tout seul quand l'enceinte USB est absente (eteinte) depuis
 arret_auto_min minutes (config.json, 60 par defaut, 0 = jamais).
 
 La radio s'arrete aussi quand Spotify se met a jouer sur l'enceinte.
+Si le flux s'arrete tout seul (coupure reseau, flux en panne), il est relance.
 stations.tsv et config.json sont relus a chaud (modifies par radio-admin).
 Les appuis courts sont comptes : l'action part FENETRE_APPUIS s apres le dernier appui.
 """
@@ -56,6 +57,7 @@ minuterie = None   # lance la station DELAI secondes apres le dernier appui
 voix = None        # processus pw-play de l'annonce en cours
 tenu = False       # le bouton a ete maintenu (l'appui ne compte pas comme court)
 eteint = False
+voulu = False      # la radio doit jouer (sinon un arret de MPD est volontaire)
 appuis = 0         # nombre d'appuis courts rapproches
 compteur = None    # declenche l'action FENETRE_APPUIS s apres le dernier appui
 try:
@@ -113,14 +115,50 @@ def annoncer(fichier):
         voix.terminate()
     voix = subprocess.Popen(["pw-play", str(BASE / "voix" / fichier)])
 
+def stopper():
+    """Arret volontaire de la radio (ne pas relancer le flux)."""
+    global voulu
+    voulu = False
+    mpc("stop")
+
 def lancer():
+    global voulu
     with verrou:
         nom, url = STATIONS[index][:2]   # 3e colonne facultative : prononciation
         if voix:
             voix.wait()
         mpc("clear"); mpc("add", url.strip()); mpc("play")
         ETAT.write_text(str(index))
+        voulu = True
         print(f"lecture : {nom}", flush=True)
+
+def surveiller_flux():
+    """Relance la radio quand le flux s'arrete sans qu'on l'ait demande,
+    avec une attente croissante entre les essais (10 s, 20 s, 40 s... 5 min max)."""
+    essais, prochain = 0, 0.0
+    while True:
+        time.sleep(5)
+        if not voulu or eteint:
+            essais = 0
+            continue
+        st = subprocess.run(["mpc", "status"], capture_output=True, text=True).stdout
+        if "[playing]" in st or "[paused]" in st:
+            if essais and "[playing]" in st:
+                print(f"flux repris apres {essais} essai(s)", flush=True)
+                essais = 0
+            continue
+        if time.monotonic() < prochain:
+            continue
+        with verrou:
+            if not voulu:
+                continue
+            erreur = next((l for l in st.splitlines() if l.startswith("ERROR")), "arret inattendu")
+            essais += 1
+            attente = min(10 * 2 ** (essais - 1), 300)
+            prochain = time.monotonic() + attente
+            nom, url = STATIONS[index][:2]
+            print(f"flux coupe ({nom}) : {erreur} -- relance, essai {essais}, prochain dans {attente} s", flush=True)
+            mpc("clearerror"); mpc("clear"); mpc("add", url.strip()); mpc("play")
 
 
 # --- Spotify (soloist) ---------------------------------------------------
@@ -174,7 +212,7 @@ def arreter_pour_spotify():
         if (minuterie and minuterie.is_alive()) or en_lecture():
             if minuterie:
                 minuterie.cancel()
-            mpc("stop")
+            stopper()
             print("Spotify demarre : radio arretee", flush=True)
 
 def surveiller_spotify():
@@ -236,7 +274,7 @@ def triple():
             minuterie.cancel()
         if voix and voix.poll() is None:
             voix.terminate()
-        mpc("stop")
+        stopper()
     t = config_triple()
     debut_ms = int(float(t.get("debut_s") or 0) * 1000)
     threading.Thread(target=jouer_spotify, args=(t["uri"], debut_ms), daemon=True).start()
@@ -292,7 +330,7 @@ def simple():
             index = (index + 1) % len(STATIONS)
         # sinon : reprise de la derniere station
         threading.Thread(target=pause_spotify, daemon=True).start()
-        mpc("stop")
+        stopper()
         annoncer(voix_station(STATIONS[index]))
         if minuterie:
             minuterie.cancel()
@@ -339,7 +377,7 @@ def arret_radio():
     with verrou:
         if minuterie:
             minuterie.cancel()
-        mpc("stop")
+        stopper()
         annoncer(annonce_systeme("arret"))
         print("arret", flush=True)
 
@@ -349,7 +387,7 @@ def eteindre():
     with verrou:
         if minuterie:
             minuterie.cancel()
-        mpc("stop")
+        stopper()
     print("extinction du Pi", flush=True)
     annoncer(annonce_systeme("extinction"))
     voix.wait()
@@ -398,7 +436,7 @@ def surveiller_enceinte():
                 print(f"enceinte absente : arret du Pi dans {minutes:g} min si elle ne revient pas", flush=True)
         elif minutes and time.monotonic() - absente_depuis >= minutes * 60:
             print(f"enceinte absente depuis {minutes:g} min : extinction du Pi", flush=True)
-            mpc("stop")
+            stopper()
             subprocess.run(["sudo", "-n", "/usr/bin/systemctl", "poweroff"])
             return
 
@@ -419,5 +457,6 @@ bouton.when_released = relache
 threading.Thread(target=surveiller_spotify, daemon=True).start()
 threading.Thread(target=annoncer_pret, daemon=True).start()
 threading.Thread(target=surveiller_enceinte, daemon=True).start()
+threading.Thread(target=surveiller_flux, daemon=True).start()
 print(f"radio-bouton pret sur GPIO{GPIO}, {len(STATIONS)} stations", flush=True)
 signal.pause()

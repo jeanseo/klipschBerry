@@ -80,6 +80,16 @@ Les jetons sont dans `~/.local/share/radio-bouton/spotify-auth.json` sur le Pi (
 
   La version d'origine est sauvegardée sur le Pi dans `/boot/firmware/config.txt.avant-economie`.
 
+## Fiabilité
+
+- **Reprise des flux** : si la radio s'arrête sans qu'on l'ait demandé (coupure Wi-Fi, flux en panne), `radio-bouton` la relance, avec une attente croissante entre les essais (10 s, 20 s, 40 s… jusqu'à 5 min). Les coupures et reprises apparaissent dans le journal.
+- **Expiration de Soloist** : les builds expirent 90 jours après leur compilation. L'onglet Journal de l'interface affiche la version, la date d'expiration, le résultat de la dernière mise à jour (noté par `soloist-update` dans `~/.local/share/radio-bouton/soloist-update.json`) et permet de lancer une mise à jour. Un bandeau d'alerte apparaît quand il reste moins de 14 jours ou que la dernière mise à jour a échoué.
+- **Carte SD** : on limite les écritures plutôt que de passer le système en lecture seule, car `config.json`, les annonces et les jetons Spotify (renouvelés à chaque connexion) doivent être conservés.
+  - journal système en mémoire (réglage par défaut de Raspberry Pi OS), racine montée en `noatime` ;
+  - swap uniquement compressé en RAM, sans fichier sur la carte (`etc/rpi/swap.conf.d/90-klipsch.conf`) ;
+  - cache audio de Soloist dans `/tmp` (en RAM, 100 Mo) ;
+  - cloud-init désactivé (`etc/cloud/cloud-init.disabled`) : il ne sert qu'au premier démarrage et écrivait ses journaux à chaque démarrage (le démarrage passe aussi de 43 s à 26 s).
+
 ## Contenu du dépôt
 
 Les fichiers sont rangés au même endroit que sur le Pi : `home/` correspond à `~`, et `etc/` à `/etc`.
@@ -91,6 +101,8 @@ Les fichiers sont rangés au même endroit que sur le Pi : `home/` correspond à
 | `home/.local/bin/radio_commun.py` | code partagé : annonces par défaut, titre en cours des radios, API web Spotify |
 | `home/.local/bin/radio-admin` | interface web d'administration, port 80 (service `radio-admin.service`) |
 | `etc/sysctl.d/50-radio-admin.conf` | autorise les services utilisateur à écouter sur le port 80 |
+| `etc/rpi/swap.conf.d/90-klipsch.conf` | swap en RAM seulement (zram), sans fichier sur la carte SD |
+| `etc/cloud/cloud-init.disabled` | désactive cloud-init après l'installation |
 | `home/.local/bin/soloist-update` | met à jour Soloist (ses builds expirent au bout de 90 jours), lancé chaque semaine par `soloist-update.timer` |
 | `home/.local/share/radio-bouton/stations.tsv` | les stations, dans l'ordre du cycle : `nom<TAB>url[<TAB>prononciation]` ; la 3ᵉ colonne, facultative, est le texte lu par la voix à la place du nom (ex. « Fip Grouve ») |
 | `home/.config/mpd/mpd.conf` | MPD en service utilisateur, sortie PipeWire, port 6600 |

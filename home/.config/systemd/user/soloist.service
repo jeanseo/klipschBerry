@@ -6,7 +6,9 @@ Wants=pipewire.service pipewire-pulse.service wireplumber.service
 
 [Service]
 ExecStartPre=/bin/sleep 3
-ExecStart=/usr/local/bin/soloist --device-name Klipsch --audio-device alsa_output.usb-Actions_USB_HID___Audio_Source_ACTIONS-DEV-SN0-01.analog-stereo --initial-volume 60 --cache-size 500 --ws 127.0.0.1:0
+# cache audio en RAM (/tmp est un tmpfs) pour epargner la carte SD ; 100 Mo = minimum de soloist
+ExecStartPre=/usr/bin/install -d -m 700 /tmp/soloist-cache
+ExecStart=/usr/local/bin/soloist --device-name Klipsch --audio-device alsa_output.usb-Actions_USB_HID___Audio_Source_ACTIONS-DEV-SN0-01.analog-stereo --initial-volume 60 --cache-dir /tmp/soloist-cache --cache-size 100 --ws 127.0.0.1:0
 Restart=on-failure
 RestartSec=10
 # build expiré = code 10 : ne pas boucler

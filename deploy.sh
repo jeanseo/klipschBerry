@@ -40,8 +40,13 @@ export COPYFILE_DISABLE=1
 echo "==> fichiers utilisateur -> $HOTE:~"
 tar --no-xattrs -C home -cf - .config .local | ssh "$HOTE" 'tar -C ~ -xf - && chmod +x ~/.local/bin/radio-bouton ~/.local/bin/radio-voix ~/.local/bin/radio-admin ~/.local/bin/soloist-update'
 
-echo "==> regle udev et sysctl"
-tar --no-xattrs -C etc -cf - udev sysctl.d | ssh "$HOTE" 'T=$(mktemp -d) && tar -C "$T" -xf - && sudo install -m 644 "$T"/udev/rules.d/* /etc/udev/rules.d/ && sudo install -m 644 "$T"/sysctl.d/* /etc/sysctl.d/ && rm -rf "$T" && sudo udevadm control --reload && sudo /usr/sbin/sysctl -q --system'
+echo "==> fichiers systeme (udev, sysctl, swap, cloud-init)"
+tar --no-xattrs -C etc -cf - udev sysctl.d rpi cloud | ssh "$HOTE" 'T=$(mktemp -d) && tar -C "$T" -xf - &&
+  sudo install -m 644 "$T"/udev/rules.d/* /etc/udev/rules.d/ &&
+  sudo install -m 644 "$T"/sysctl.d/* /etc/sysctl.d/ &&
+  sudo install -D -m 644 -t /etc/rpi/swap.conf.d "$T"/rpi/swap.conf.d/* &&
+  sudo install -D -m 644 -t /etc/cloud "$T"/cloud/cloud-init.disabled &&
+  rm -rf "$T" && sudo udevadm control --reload && sudo /usr/sbin/sysctl -q --system'
 
 ssh "$HOTE" '
   cut -f2 ~/.local/share/radio-bouton/stations.tsv > ~/.config/mpd/playlists/radios.m3u
