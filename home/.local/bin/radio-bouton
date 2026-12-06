@@ -3,6 +3,7 @@
 
 Appui court      : station suivante (ou reprise de la derniere si la radio est arretee).
                    Met d'abord Spotify en pause si Klipsch est l'appareil Spotify actif.
+Triple appui     : coupe radio/Spotify et lance « Le Paraguay n'est plus ce qu'il etait » (Sardou) a 0:38.
 Maintien 1 s     : arret de la radio.
 Maintien 5 s     : extinction du Pi. Un appui sur le bouton (GPIO3) le rallume.
 
@@ -21,6 +22,9 @@ from gpiozero import Button
 GPIO = int(os.environ.get("RADIO_GPIO", "3"))   # GPIO3 : seule broche qui rallume un Pi 3 arrete
 DELAI = 1.5              # secondes de calme apres le dernier appui avant de lancer la station
 DELAI_EXTINCTION = 5.0   # secondes de maintien pour eteindre le Pi
+FENETRE_TRIPLE = 0.6     # secondes max entre deux appuis d'un triple appui
+MORCEAU_TRIPLE = "spotify:track:249mprlF9YymTRuj65bRL5"   # Sardou - Le Paraguay n'est plus ce qu'il etait
+DEBUT_TRIPLE_MS = 38_000                                    # le morceau demarre a 0:38
 BASE = Path.home() / ".local/share/radio-bouton"
 ETAT = BASE / "derniere"
 SOLOIST = "/usr/local/bin/soloist"
@@ -31,6 +35,9 @@ minuterie = None   # lance la station DELAI secondes apres le dernier appui
 voix = None        # processus pw-play de l'annonce en cours
 tenu = False       # le bouton a ete maintenu (l'appui ne compte pas comme court)
 eteint = False
+appuis = 0         # nombre d'appuis courts rapproches
+dernier_appui = 0.0
+index_avant = 0    # station avant la serie d'appuis (restauree apres un triple appui)
 try:
     index = int(ETAT.read_text()) % len(STATIONS)
 except Exception:
@@ -136,8 +143,44 @@ def surveiller_spotify():
 
 # --- Bouton --------------------------------------------------------------
 
+def jouer_spotify(uri, debut_ms=0):
+    try:
+        subprocess.run([SOLOIST, "ctl", "activate"], capture_output=True, timeout=10)
+        subprocess.run([SOLOIST, "ctl", "play", uri], capture_output=True, timeout=10)
+        if debut_ms:
+            # le seek n'est pris en compte qu'une fois la lecture effectivement demarree
+            for _ in range(50):
+                if soloist_statut() == "playing":
+                    break
+                time.sleep(0.1)
+            subprocess.run([SOLOIST, "ctl", "seek", str(debut_ms)], capture_output=True, timeout=10)
+        print(f"Spotify : {uri} a {debut_ms} ms", flush=True)
+    except Exception as e:
+        print(f"lecture Spotify impossible : {e}", flush=True)
+
+def triple():
+    global index
+    with verrou:
+        if minuterie:
+            minuterie.cancel()
+        if voix and voix.poll() is None:
+            voix.terminate()
+        mpc("stop")
+        index = index_avant   # les 2 premiers appuis ne font pas avancer les stations
+    threading.Thread(target=jouer_spotify, args=(MORCEAU_TRIPLE, DEBUT_TRIPLE_MS), daemon=True).start()
+
 def court():
-    global index, minuterie
+    global index, minuterie, appuis, dernier_appui, index_avant
+    maintenant = time.monotonic()
+    if maintenant - dernier_appui <= FENETRE_TRIPLE:
+        appuis += 1
+    else:
+        appuis, index_avant = 1, index
+    dernier_appui = maintenant
+    if appuis >= 3:
+        appuis = 0
+        triple()
+        return
     with verrou:
         if (minuterie and minuterie.is_alive()) or en_lecture():
             index = (index + 1) % len(STATIONS)

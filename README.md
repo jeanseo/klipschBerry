@@ -11,6 +11,7 @@ Raspberry Pi 3 B+ branché en USB sur une enceinte Klipsch, qui sert à la fois 
 | Geste | Pi allumé | Pi éteint |
 |---|---|---|
 | appui court | station suivante, annoncée par la voix (la radio démarre 1,5 s après le dernier appui) ; si la radio est arrêtée, reprise de la dernière station | démarre le Pi, puis « Radio prête » |
+| triple appui rapide | coupe la radio ou Spotify et lance *Le Paraguay n'est plus ce qu'il était* (Michel Sardou) sur Spotify, à partir de 0:38 | |
 | maintien 1 s | « Radio arrêtée » | |
 | maintien 5 s | « Extinction », puis arrêt propre du Pi | |
 
