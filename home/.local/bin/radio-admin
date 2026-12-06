@@ -5,6 +5,8 @@
 - generation des annonces vocales (radio-voix, seulement les manquantes)
 - annonces systeme (arret, demarrage, extinction, double appui) et morceau Spotify du triple appui (config.json)
 - connexion a l'API Spotify (PKCE) et playlist du double appui
+- onglet Journal : messages des services depuis le demarrage du Pi (journal systeme,
+  lisible grace au groupe adm)
 
 radio-bouton relit ces fichiers a chaud : pas besoin de le redemarrer.
 Pas d'authentification : a n'exposer que sur le reseau local.
@@ -35,6 +37,7 @@ verrou = threading.Lock()
 generation = {"en_cours": False, "journal": "", "code": None}
 titres = {}   # cache uri -> titre Spotify
 connexion = {}   # connexion Spotify en cours : client_id, verifier, state
+SERVICES = ["radio-bouton", "radio-admin", "soloist", "mpd", "soloist-update"]
 
 
 # --- fichiers ------------------------------------------------------------
@@ -120,6 +123,34 @@ def titre_spotify(uri):
     return titres[uri]
 
 
+# --- journal des services --------------------------------------------------
+
+def journal(service, n):
+    services = SERVICES if service == "tous" else [service]
+    cmd = ["journalctl", "--no-pager", "-o", "json", "-n", str(n)]
+    cmd += [f"_SYSTEMD_USER_UNIT={sv}.service" for sv in services]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    lignes = []
+    for l in r.stdout.splitlines():
+        try:
+            e = json.loads(l)
+        except ValueError:
+            continue
+        msg = e.get("MESSAGE", "")
+        if isinstance(msg, list):   # message non UTF-8 : liste d'octets
+            msg = bytes(msg).decode(errors="replace")
+        lignes.append({"t": int(e.get("__REALTIME_TIMESTAMP", 0)) // 1000,
+                       "service": e.get("_SYSTEMD_USER_UNIT", "").removesuffix(".service"),
+                       "prio": int(e.get("PRIORITY", 6)), "msg": msg})
+    lignes.reverse()   # plus recent en premier
+    return lignes
+
+def etat_services():
+    r = subprocess.run(["systemctl", "--user", "is-active", *[f"{sv}.service" for sv in SERVICES]],
+                       capture_output=True, text=True, timeout=10)
+    return dict(zip(SERVICES, r.stdout.split()))
+
+
 # --- generation des voix -------------------------------------------------
 
 def generer_voix():
@@ -168,6 +199,16 @@ class Admin(BaseHTTPRequestHandler):
         chemin = urllib.parse.urlparse(self.path).path
         if chemin == "/":
             return self.repondre(200, PAGE, "text/html; charset=utf-8")
+        if chemin == "/api/journal":
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            service = q.get("service", ["tous"])[0]
+            if service != "tous" and service not in SERVICES:
+                return self.repondre(400, {"erreur": "service inconnu"})
+            n = max(10, min(int(q.get("n", ["300"])[0] or 300), 2000))
+            try:
+                return self.repondre(200, {"lignes": journal(service, n), "services": etat_services()})
+            except (OSError, subprocess.SubprocessError) as e:
+                return self.repondre(500, {"erreur": f"journal illisible : {e}"})
         if chemin == "/api/etat":
             return self.repondre(200, self.etat())
         if chemin == "/api/titre":
@@ -303,6 +344,25 @@ pre{background:var(--champ);border:1px solid var(--bord);border-radius:7px;paddi
 .ligne label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--doux)}
 .ligne .large{flex:1 1 280px}
 .titre{margin-top:8px;font-size:14px}
+.onglets{display:flex;gap:4px;border-bottom:1px solid var(--bord);margin:12px 0 18px}
+.onglets a{padding:8px 14px;color:var(--doux);text-decoration:none;border-bottom:2px solid transparent;margin-bottom:-1px;font-weight:500}
+.onglets a:hover{color:var(--texte)}
+.onglets a[aria-selected=true]{color:var(--accent);border-bottom-color:var(--accent)}
+.ligne .coche,.coche{display:flex;flex-direction:row;align-items:center;gap:6px;font-size:14px;color:var(--doux);white-space:nowrap}
+.coche input{width:auto}
+.pastilles{display:flex;gap:6px;flex-wrap:wrap}
+.pastille{font-size:12px;border:1px solid var(--bord);border-radius:99px;padding:2px 9px;color:var(--doux)}
+.pastille.active{color:var(--ok);border-color:var(--ok)}
+.pastille.failed{color:var(--alerte);border-color:var(--alerte)}
+.journal{font:12.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;border:1px solid var(--bord);border-radius:8px;background:var(--champ);max-height:65vh;overflow:auto}
+.journal .l{display:grid;grid-template-columns:auto auto 1fr;gap:10px;padding:3px 10px;border-top:1px solid var(--bord)}
+.journal .l:first-child{border-top:0}
+.journal .h{color:var(--doux);white-space:nowrap}
+.journal .s{color:var(--accent);white-space:nowrap}
+.journal .m{white-space:pre-wrap;word-break:break-word}
+.journal .err .m{color:var(--alerte)}
+.journal .vide{padding:12px;color:var(--doux)}
+@media (max-width:560px){.journal .l{grid-template-columns:auto 1fr}.journal .s{display:none}}
 .annonce{display:grid;grid-template-columns:200px 1fr;gap:4px 10px;align-items:center;padding:8px 0;border-top:1px solid var(--bord)}
 .annonce:first-child{border-top:0}
 .annonce label{font-size:14px}
@@ -317,7 +377,32 @@ pre{background:var(--champ);border:1px solid var(--bord);border-radius:7px;paddi
 <body>
 <main>
 <h1>Radio Klipsch</h1>
-<p class="sous">Stations du bouton, annonces vocales et morceau du triple appui.</p>
+<nav class="onglets" role="tablist">
+  <a href="#reglages" role="tab" data-onglet="reglages">Réglages</a>
+  <a href="#journal" role="tab" data-onglet="journal">Journal</a>
+</nav>
+
+<div id="onglet-journal" hidden>
+<section>
+  <div class="tete">
+    <h2>Messages des services</h2>
+    <div class="ligne" style="align-items:center">
+      <select id="j-service" style="width:auto">
+        <option value="tous">Tous les services</option>
+        <option>radio-bouton</option><option>radio-admin</option><option>soloist</option><option>mpd</option><option>soloist-update</option>
+      </select>
+      <label class="coche"><input type="checkbox" id="j-auto" checked> actualiser</label>
+    </div>
+  </div>
+  <div id="j-services" class="pastilles"></div>
+  <input id="j-filtre" placeholder="Filtrer (ex. appui, Spotify, erreur…)" style="margin:10px 0">
+  <div id="j-lignes" class="journal"></div>
+  <p class="aide" style="margin-top:10px">Les messages sont conservés depuis le dernier démarrage du Pi.</p>
+</section>
+</div>
+
+<div id="onglet-reglages">
+<p class="sous">Stations du bouton, annonces vocales, double et triple appui.</p>
 
 <section>
   <div class="tete">
@@ -387,6 +472,7 @@ pre{background:var(--champ);border:1px solid var(--bord);border-radius:7px;paddi
   </div>
   <div id="titre" class="titre"></div>
 </section>
+</div>
 </main>
 <div id="toast"></div>
 
@@ -584,6 +670,41 @@ $("#triple").onclick = async () => {
   catch (err) { toast(err.message); }
 };
 $("#uri").onchange = titre;
+
+// --- onglets et journal
+let lignesJournal = [], minuterieJournal = null;
+function montrerOnglet() {
+  const o = location.hash === "#journal" ? "journal" : "reglages";
+  document.querySelectorAll(".onglets a").forEach(a => a.setAttribute("aria-selected", a.dataset.onglet === o));
+  $("#onglet-journal").hidden = o !== "journal"; $("#onglet-reglages").hidden = o !== "reglages";
+  clearTimeout(minuterieJournal);
+  if (o === "journal") chargerJournal();
+}
+function heure(ms) {
+  const d = new Date(ms), aujourdhui = new Date().toDateString() === d.toDateString();
+  return (aujourdhui ? "" : d.toLocaleDateString("fr-FR", {day: "2-digit", month: "2-digit"}) + " ") + d.toLocaleTimeString("fr-FR");
+}
+function dessinerJournal() {
+  const f = $("#j-filtre").value.trim().toLowerCase();
+  const l = lignesJournal.filter(x => !f || x.msg.toLowerCase().includes(f) || x.service.includes(f));
+  const erreur = x => x.prio <= 3 || /impossible|erreur|error|échec|failed|refus/i.test(x.msg);
+  $("#j-lignes").innerHTML = l.length ? l.map(x => `<div class="l${erreur(x) ? " err" : ""}"><span class="h">${heure(x.t)}</span><span class="s">${esc(x.service)}</span><span class="m">${esc(x.msg)}</span></div>`).join("")
+    : '<div class="vide">Aucun message.</div>';
+}
+async function chargerJournal() {
+  clearTimeout(minuterieJournal);
+  try {
+    const r = await api("/api/journal?service=" + encodeURIComponent($("#j-service").value) + "&n=400");
+    lignesJournal = r.lignes; dessinerJournal();
+    $("#j-services").innerHTML = Object.entries(r.services).map(([k, v]) => `<span class="pastille ${esc(v)}" title="${esc(v)}">${esc(k)} : ${v === "active" ? "actif" : v === "inactive" ? "arrêté" : v === "failed" ? "en échec" : esc(v)}</span>`).join("");
+  } catch (err) { toast(err.message); }
+  if ($("#j-auto").checked && location.hash === "#journal") minuterieJournal = setTimeout(chargerJournal, 4000);
+}
+$("#j-service").onchange = chargerJournal;
+$("#j-auto").onchange = chargerJournal;
+$("#j-filtre").oninput = dessinerJournal;
+addEventListener("hashchange", montrerOnglet);
+montrerOnglet();
 $("#sp-connecter").onclick = async () => {
   try {
     const r = await api("/api/spotify/debut", {client_id: $("#sp-client").value});

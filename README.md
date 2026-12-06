@@ -43,6 +43,7 @@ Le GPIO3 est la seule broche qui peut rallumer un Pi 3 arrêté. L'I2C doit donc
 - modifier les annonces système (« Radio arrêtée », « Radio prête », « Extinction ») ;
 - générer les annonces vocales manquantes et les écouter ;
 - connecter l'API Spotify et choisir la playlist du double appui ;
+- onglet **Journal** : messages des services (`radio-bouton`, `radio-admin`, `soloist`, `mpd`, `soloist-update`) depuis le démarrage du Pi, avec leur état, un filtre et l'actualisation automatique ;
 - choisir le morceau du triple appui (lien `open.spotify.com`, URI `spotify:…` ou identifiant ; morceau, album ou playlist) et la seconde de départ.
 
 `radio-bouton` relit `stations.tsv` et `config.json` à chaque appui : rien à redémarrer. Toutes les annonces sont nommées d'après le texte lu (`st-<sha1>.wav`), donc réordonner ne demande pas de régénérer. L'interface n'a pas de mot de passe : ne pas l'exposer hors du réseau local.
