@@ -1,0 +1,12 @@
+[Unit]
+Description=Bouton radio (France Inter / FIP) avec annonce vocale
+After=mpd.service pipewire.service
+Wants=mpd.service pipewire.service
+
+[Service]
+ExecStart=%h/.local/bin/radio-bouton
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

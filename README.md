@@ -1,0 +1,111 @@
+# klipschBerry
+
+Raspberry Pi 3 B+ branché en USB sur une enceinte Klipsch, qui sert à la fois de :
+
+- **récepteur Spotify Connect** (appareil « Klipsch »), avec [Spotify Soloist](https://soloist-builds.spotifycdn.com/) ;
+- **radio** France Inter, FIP et ses webradios, et Radio Nova, avec MPD ;
+- **commande par un seul bouton poussoir**, avec des annonces vocales générées par [Piper](https://github.com/OHF-Voice/piper1-gpl).
+
+## Le bouton
+
+| Geste | Pi allumé | Pi éteint |
+|---|---|---|
+| appui court | station suivante, annoncée par la voix (la radio démarre 1,5 s après le dernier appui) ; si la radio est arrêtée, reprise de la dernière station | démarre le Pi, puis « Radio prête » |
+| maintien 1 s | « Radio arrêtée » | |
+| maintien 5 s | « Extinction », puis arrêt propre du Pi | |
+
+Entre Spotify et la radio, c'est toujours la dernière action qui gagne :
+
+- un appui sur le bouton met Spotify en pause, seulement si Klipsch est l'appareil Spotify actif ;
+- quand Spotify se met à jouer sur l'enceinte, la radio s'arrête.
+
+### Câblage
+
+Le bouton se branche entre le **GPIO3 (pin 5)** et une **masse (pin 9)**. Aucune résistance n'est nécessaire.
+
+Le GPIO3 est la seule broche qui peut rallumer un Pi 3 arrêté. L'I2C doit donc rester désactivé.
+
+```
+ pin 1  3V3    ● ●  pin 2
+ pin 3  GPIO2  ● ●  pin 4
+ pin 5  GPIO3  ● ●  pin 6     ◄── bouton
+ pin 7  GPIO4  ● ●  pin 8
+ pin 9  GND    ● ●  pin 10    ◄── bouton
+```
+
+## Contenu du dépôt
+
+Les fichiers sont rangés au même endroit que sur le Pi : `home/` correspond à `~`, et `etc/` à `/etc`.
+
+| Fichier | Rôle |
+|---|---|
+| `home/.local/bin/radio-bouton` | lit le bouton, pilote MPD, se coordonne avec Spotify (service `radio-bouton.service`) |
+| `home/.local/bin/radio-voix` | génère les annonces `.wav` avec Piper à partir de `stations.tsv` |
+| `home/.local/bin/soloist-update` | met à jour Soloist (ses builds expirent au bout de 90 jours), lancé chaque semaine par `soloist-update.timer` |
+| `home/.local/share/radio-bouton/stations.tsv` | les stations, dans l'ordre du cycle : `nom<TAB>url` |
+| `home/.config/mpd/mpd.conf` | MPD en service utilisateur, sortie PipeWire, port 6600 |
+| `home/.config/systemd/user/*.service` | services utilisateur : `radio-bouton`, `soloist`, `soloist-update` |
+| `etc/udev/rules.d/90-klipsch.rules` | crée l'unité `dev-klipsch.device` quand l'enceinte USB apparaît, et lance `soloist` |
+| `deploy.sh` | envoie le dépôt sur le Pi et redémarre `mpd` et `radio-bouton` |
+| `pull.sh` | recopie dans le dépôt les fichiers modifiés directement sur le Pi |
+
+Certains éléments sont volontairement **absents** du dépôt :
+
+- les identifiants Spotify (`~/.local/share/soloist/`) ;
+- le binaire `soloist` ;
+- le modèle de voix Piper et son environnement Python ;
+- les annonces `.wav`.
+
+Tous sont recréés lors de l'installation.
+
+## Utilisation au quotidien
+
+```sh
+./deploy.sh            # après une modification dans le dépôt
+./deploy.sh --voix     # idem, et régénère les annonces (après un changement de stations.tsv)
+./pull.sh && git diff  # après une modification faite directement sur le Pi
+```
+
+Pour ajouter une station, ajoute une ligne `Nom<TAB>url` dans `stations.tsv` puis lance `./deploy.sh --voix`. Pour changer de voix, lance sur le Pi `radio-voix fr_FR-tom-medium`.
+
+Les journaux des services ne sont pas conservés sur le disque. Pour les consulter :
+
+```sh
+ssh klipsch systemctl --user status radio-bouton
+```
+
+## Installation sur un Pi neuf
+
+Ces étapes ont été écrites pour Raspberry Pi OS basé sur Debian 13 (trixie), avec PipeWire. L'utilisateur doit être dans le groupe `gpio` et avoir accès à `sudo` sans mot de passe, ce qui est le cas par défaut sur Raspberry Pi OS. `sudo` sert à éteindre le Pi depuis le bouton.
+
+1. **Paquets.** MPD tourne en service utilisateur, donc on désactive l'instance système :
+   ```sh
+   sudo apt install mpd mpc python3-gpiozero python3-venv
+   sudo systemctl disable --now mpd.service mpd.socket
+   mkdir -p ~/.config/mpd/playlists ~/.local/share/mpd/music ~/.local/share/radio-bouton/voix ~/.local/share/piper-voix
+   ```
+2. **Lancement des services sans session ouverte** :
+   ```sh
+   sudo loginctl enable-linger $USER
+   ```
+3. **Fichiers du dépôt.** Depuis le Mac, lance `./deploy.sh <hote>`.
+4. **Piper**, avec la voix française « siwis » :
+   ```sh
+   python3 -m venv ~/.local/share/piper-venv
+   ~/.local/share/piper-venv/bin/pip install piper-tts
+   ~/.local/bin/radio-voix          # télécharge la voix et génère les annonces
+   ```
+5. **Soloist** : installe-le avec `~/.local/bin/soloist-update`, puis connecte l'appareil « Klipsch » une première fois depuis l'application Spotify (Premium requis). Si `soloist` demande une clé d'API, utilise `soloist setup-api-key`.
+6. **Activation des services** :
+   ```sh
+   systemctl --user daemon-reload
+   systemctl --user enable --now mpd.service radio-bouton.service soloist.service soloist-update.timer
+   ```
+
+Le nom de la sortie audio (`alsa_output.usb-Actions_USB_HID___Audio_Source_ACTIONS-DEV-SN0-01.analog-stereo`) et les identifiants USB `10d6:dd00` de la règle udev sont propres à cette enceinte. Avec une autre enceinte, adapte-les dans `soloist.service`, `90-klipsch.rules` et `radio-bouton` (fonction `annoncer_pret`).
+
+## Bon à savoir
+
+- Le bouton de sélection de source de l'enceinte coupe la liaison USB pendant environ 2 s. Les touches de l'enceinte ne remontent aucune commande au Pi.
+- Chaque annonce commence par 0,5 s de silence, sinon le début est coupé pendant que l'enceinte USB sort de veille.
+- `soloist` tourne avec `--ws 127.0.0.1:0` : son interface de commande (`soloist ctl …`) n'écoute que sur le Pi lui-même.

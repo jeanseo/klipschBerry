@@ -1,0 +1,6 @@
+*.bak*
+__pycache__/
+*.wav
+*.onnx
+*.onnx.json
+.DS_Store

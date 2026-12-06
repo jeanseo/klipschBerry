@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Bouton poussoir -> radios (France Inter, FIP, Nova...) avec annonce vocale.
+
+Appui court      : station suivante (ou reprise de la derniere si la radio est arretee).
+                   Met d'abord Spotify en pause si Klipsch est l'appareil Spotify actif.
+Maintien 1 s     : arret de la radio.
+Maintien 5 s     : extinction du Pi. Un appui sur le bouton (GPIO3) le rallume.
+
+La radio s'arrete aussi quand Spotify se met a jouer sur l'enceinte.
+"""
+import json
+import os
+import signal
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+from gpiozero import Button
+
+GPIO = int(os.environ.get("RADIO_GPIO", "3"))   # GPIO3 : seule broche qui rallume un Pi 3 arrete
+DELAI = 1.5              # secondes de calme apres le dernier appui avant de lancer la station
+DELAI_EXTINCTION = 5.0   # secondes de maintien pour eteindre le Pi
+BASE = Path.home() / ".local/share/radio-bouton"
+ETAT = BASE / "derniere"
+SOLOIST = "/usr/local/bin/soloist"
+STATIONS = [l.split("\t") for l in (BASE / "stations.tsv").read_text().splitlines() if l.strip()]
+
+verrou = threading.Lock()
+minuterie = None   # lance la station DELAI secondes apres le dernier appui
+voix = None        # processus pw-play de l'annonce en cours
+tenu = False       # le bouton a ete maintenu (l'appui ne compte pas comme court)
+eteint = False
+try:
+    index = int(ETAT.read_text()) % len(STATIONS)
+except Exception:
+    index = 0
+
+
+# --- MPD et annonces -----------------------------------------------------
+
+def mpc(*args):
+    return subprocess.run(["mpc", "-q", *args], capture_output=True, text=True).stdout
+
+def en_lecture():
+    return "[playing]" in subprocess.run(["mpc", "status"], capture_output=True, text=True).stdout
+
+def annoncer(fichier):
+    global voix
+    if voix and voix.poll() is None:
+        voix.terminate()
+    voix = subprocess.Popen(["pw-play", str(BASE / "voix" / fichier)])
+
+def lancer():
+    with verrou:
+        nom, url = STATIONS[index]
+        if voix:
+            voix.wait()
+        mpc("clear"); mpc("add", url.strip()); mpc("play")
+        ETAT.write_text(str(index))
+        print(f"lecture : {nom}", flush=True)
+
+
+# --- Spotify (soloist) ---------------------------------------------------
+
+def soloist_statut():
+    r = subprocess.run([SOLOIST, "ctl", "now", "--json"], capture_output=True, text=True, timeout=5)
+    return json.loads(r.stdout).get("status")
+
+def pause_spotify():
+    """Met Spotify en pause, seulement si Klipsch est l'appareil Spotify actif
+    (sinon on mettrait en pause la musique du telephone ou d'un autre appareil)."""
+    try:
+        st = subprocess.run([SOLOIST, "ctl", "status"], capture_output=True, text=True, timeout=5).stdout
+        if "active device: yes" in st and soloist_statut() == "playing":
+            subprocess.run([SOLOIST, "ctl", "pause"], capture_output=True, timeout=5)
+            print("Spotify mis en pause", flush=True)
+    except Exception as e:
+        print(f"pause Spotify impossible : {e}", flush=True)
+
+def spotify_joue():
+    """Confirme aupres de soloist que Spotify joue vraiment : apres une pause,
+    le flux PipeWire peut se reactiver brievement sans lecture reelle."""
+    time.sleep(0.7)
+    try:
+        return soloist_statut() == "playing"
+    except Exception:
+        return True   # soloist injoignable : on se fie a PipeWire
+
+def arreter_pour_spotify():
+    if not spotify_joue():
+        print("flux Spotify reactive sans lecture : ignore", flush=True)
+        return
+    with verrou:
+        if (minuterie and minuterie.is_alive()) or en_lecture():
+            if minuterie:
+                minuterie.cancel()
+            mpc("stop")
+            print("Spotify demarre : radio arretee", flush=True)
+
+def surveiller_spotify():
+    """Suit les changements PipeWire (pw-dump -m) : quand le flux Spotify passe
+    de idle a running, la radio s'arrete."""
+    noeuds = {}   # id -> dernier etat des noeuds spotify
+    dec = json.JSONDecoder()
+    while True:
+        proc = subprocess.Popen(["pw-dump", "-m", "-N"], stdout=subprocess.PIPE, text=True)
+        tampon = ""
+        premier = True   # le 1er bloc est l'etat initial, pas un changement
+        for ligne in proc.stdout:
+            tampon += ligne
+            if not ligne.startswith("]"):
+                continue
+            try:
+                objets, _ = dec.raw_decode(tampon)
+            except ValueError:
+                continue
+            tampon = ""
+            for o in objets:
+                oid, info = o.get("id"), o.get("info")
+                if info is None:          # objet supprime
+                    noeuds.pop(oid, None)
+                    continue
+                props = info.get("props") or {}
+                if "spotify" in str(props.get("node.name", "")).lower() or oid in noeuds:
+                    avant, etat = noeuds.get(oid), info.get("state")
+                    if etat is None:
+                        continue
+                    noeuds[oid] = etat
+                    if etat == "running" and avant != "running" and not premier:
+                        arreter_pour_spotify()
+            premier = False
+        proc.wait()
+        time.sleep(5)
+
+
+# --- Bouton --------------------------------------------------------------
+
+def court():
+    global index, minuterie
+    with verrou:
+        if (minuterie and minuterie.is_alive()) or en_lecture():
+            index = (index + 1) % len(STATIONS)
+        # sinon : reprise de la derniere station
+        threading.Thread(target=pause_spotify, daemon=True).start()
+        mpc("stop")
+        annoncer(f"{index}.wav")
+        if minuterie:
+            minuterie.cancel()
+        minuterie = threading.Timer(DELAI, lancer)
+        minuterie.start()
+
+def arret_radio():
+    global tenu
+    tenu = True
+    with verrou:
+        if minuterie:
+            minuterie.cancel()
+        mpc("stop")
+        annoncer("arret.wav")
+        print("arret", flush=True)
+
+def eteindre():
+    global eteint
+    eteint = True
+    with verrou:
+        if minuterie:
+            minuterie.cancel()
+        mpc("stop")
+    print("extinction du Pi", flush=True)
+    annoncer("extinction.wav")
+    voix.wait()
+    subprocess.run(["sudo", "-n", "/usr/bin/systemctl", "poweroff"])
+
+def maintenu():
+    """Appele chaque seconde tant que le bouton reste enfonce."""
+    if eteint:
+        return
+    if bouton.held_time >= DELAI_EXTINCTION:
+        eteindre()
+    elif not tenu:
+        arret_radio()
+
+def relache():
+    global tenu
+    if tenu:
+        tenu = False
+    else:
+        court()
+
+def annoncer_pret():
+    for _ in range(90):   # l'enceinte peut mettre un moment a apparaitre au boot
+        r = subprocess.run(["pw-cli", "ls", "Node"], capture_output=True, text=True).stdout
+        if "alsa_output.usb-Actions" in r:
+            break
+        time.sleep(1)
+    time.sleep(4)   # laisse PipeWire et l'enceinte finir de s'initialiser
+    annoncer("pret.wav")
+
+
+bouton = Button(GPIO, pull_up=True, bounce_time=0.05, hold_time=1.0, hold_repeat=True)
+bouton.when_held = maintenu
+bouton.when_released = relache
+threading.Thread(target=surveiller_spotify, daemon=True).start()
+threading.Thread(target=annoncer_pret, daemon=True).start()
+print(f"radio-bouton pret sur GPIO{GPIO}, {len(STATIONS)} stations", flush=True)
+signal.pause()

@@ -1,0 +1,37 @@
+#!/bin/sh
+# Regenere les annonces vocales du bouton radio avec Piper.
+# Usage : radio-voix [voix]   (defaut : fr_FR-siwis-medium)
+set -e
+VOIX="${1:-fr_FR-siwis-medium}"
+BASE="$HOME/.local/share/radio-bouton"
+MODELES="$HOME/.local/share/piper-voix"
+PIPER="$HOME/.local/share/piper-venv/bin/piper"
+SILENCE=0.5   # secondes de silence en tete : laisse l'enceinte USB se reveiller
+
+[ -f "$MODELES/$VOIX.onnx" ] || (cd "$MODELES" && "$HOME/.local/share/piper-venv/bin/python" -m piper.download_voices "$VOIX")
+
+dire() { # dire <fichier> <texte>
+    printf '%s' "$2" | "$PIPER" -m "$MODELES/$VOIX.onnx" -f "$BASE/voix/$1.tmp.wav"
+    python3 - "$BASE/voix/$1.tmp.wav" "$SILENCE" <<'EOF'
+import sys, wave
+f, sec = sys.argv[1], float(sys.argv[2])
+with wave.open(f) as w:
+    params, data = w.getparams(), w.readframes(w.getnframes())
+blanc = b"\0" * (int(params.framerate * sec) * params.sampwidth * params.nchannels)
+with wave.open(f, "wb") as w:
+    w.setparams(params)
+    w.writeframes(blanc + data)
+EOF
+    mv "$BASE/voix/$1.tmp.wav" "$BASE/voix/$1.wav"
+    echo "$1 : $2"
+}
+
+i=0
+while IFS="	" read -r nom url; do
+    [ -n "$nom" ] || continue
+    dire "$i" "$nom"
+    i=$((i + 1))
+done < "$BASE/stations.tsv"
+dire arret "Radio arrêtée"
+dire pret "Radio prête"
+dire extinction "Extinction"

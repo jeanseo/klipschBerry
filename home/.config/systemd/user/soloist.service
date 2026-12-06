@@ -1,0 +1,16 @@
+[Unit]
+Description=Spotify Soloist (Spotify Connect) sur enceinte Klipsch USB
+BindsTo=dev-klipsch.device
+After=dev-klipsch.device pipewire.service pipewire-pulse.service wireplumber.service
+Wants=pipewire.service pipewire-pulse.service wireplumber.service
+
+[Service]
+ExecStartPre=/bin/sleep 3
+ExecStart=/usr/local/bin/soloist --device-name Klipsch --audio-device alsa_output.usb-Actions_USB_HID___Audio_Source_ACTIONS-DEV-SN0-01.analog-stereo --initial-volume 60 --cache-size 500 --ws 127.0.0.1:0
+Restart=on-failure
+RestartSec=10
+# build expiré = code 10 : ne pas boucler
+RestartPreventExitStatus=10
+
+[Install]
+WantedBy=dev-klipsch.device default.target

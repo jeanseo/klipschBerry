@@ -1,0 +1,13 @@
+#!/bin/bash
+# Met à jour Spotify Soloist (les builds expirent après 90 jours)
+set -euo pipefail
+URL=https://soloist-builds.spotifycdn.com/soloist_release_arm64.tar.gz
+T=$(mktemp -d); trap "rm -rf $T" EXIT
+curl -fsSL -o "$T/s.tgz" "$URL"
+tar -xzf "$T/s.tgz" -C "$T"
+test -x "$T/soloist"
+NEW=$("$T/soloist" --version); CUR=$(/usr/local/bin/soloist --version 2>/dev/null || echo none)
+if [ "$NEW" = "$CUR" ]; then echo "à jour: $CUR"; exit 0; fi
+echo "mise à jour: $CUR -> $NEW"
+sudo install -m 755 "$T/soloist" /usr/local/bin/soloist
+if systemctl --user is-active --quiet soloist.service; then systemctl --user restart soloist.service; fi

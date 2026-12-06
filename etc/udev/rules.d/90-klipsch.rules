@@ -1,0 +1,1 @@
+ACTION!="remove", SUBSYSTEM=="sound", KERNEL=="card*", ATTRS{idVendor}=="10d6", ATTRS{idProduct}=="dd00", TAG+="systemd", ENV{SYSTEMD_ALIAS}="/dev/klipsch", ENV{SYSTEMD_USER_WANTS}+="soloist.service"
