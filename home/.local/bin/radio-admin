@@ -3,12 +3,12 @@
 
 - stations : nom, url du flux, prononciation, ordre (stations.tsv)
 - generation des annonces vocales (radio-voix, seulement les manquantes)
-- annonces systeme (arret, demarrage, extinction) et morceau Spotify du triple appui (config.json)
+- annonces systeme (arret, demarrage, extinction, double appui) et morceau Spotify du triple appui (config.json)
+- connexion a l'API Spotify (PKCE) et playlist du double appui
 
 radio-bouton relit ces fichiers a chaud : pas besoin de le redemarrer.
 Pas d'authentification : a n'exposer que sur le reseau local.
 """
-import hashlib
 import json
 import os
 import re
@@ -19,6 +19,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import radio_commun as rc
+
 PORT = int(os.environ.get("RADIO_ADMIN_PORT", "8080"))
 BASE = Path.home() / ".local/share/radio-bouton"
 STATIONS = BASE / "stations.tsv"
@@ -27,12 +29,12 @@ VOIX = BASE / "voix"
 PLAYLIST = Path.home() / ".config/mpd/playlists/radios.m3u"
 RADIO_VOIX = Path.home() / ".local/bin/radio-voix"
 TRIPLE_DEFAUT = {"uri": "spotify:track:249mprlF9YymTRuj65bRL5", "debut_s": 38}
-ANNONCES_DEFAUT = {"arret": "Radio arrêtée", "pret": "Radio prête", "extinction": "Extinction"}
-ANNONCES_LIBELLES = {"arret": "Arrêt (maintien 1 s)", "pret": "Démarrage du Pi", "extinction": "Extinction (maintien 5 s)"}
+ANNONCES_DEFAUT, ANNONCES_LIBELLES = rc.ANNONCES_DEFAUT, rc.ANNONCES_LIBELLES
 
 verrou = threading.Lock()
 generation = {"en_cours": False, "journal": "", "code": None}
 titres = {}   # cache uri -> titre Spotify
+connexion = {}   # connexion Spotify en cours : client_id, verifier, state
 
 
 # --- fichiers ------------------------------------------------------------
@@ -46,8 +48,7 @@ def ecrire(chemin, texte):
 def texte_lu(st):
     return st["prononciation"] or st["nom"]
 
-def fichier_voix(texte):
-    return f"st-{hashlib.sha1(texte.strip().encode()).hexdigest()[:12]}.wav"
+fichier_voix = rc.voix_texte
 
 def lire_annonces(cfg):
     a = cfg.get("annonces", {})
@@ -157,7 +158,11 @@ class Admin(BaseHTTPRequestHandler):
     def etat(self):
         cfg = lire_config()
         triple = {**TRIPLE_DEFAUT, **cfg.get("triple", {})}
-        return {"stations": lire_stations(), "annonces": lire_annonces(cfg), "triple": triple, "generation": generation}
+        auth = rc.lire_auth()
+        spotify = {"connecte": bool(auth.get("refresh_token")), "nom": auth.get("nom", ""),
+                   "client_id": auth.get("client_id") or connexion.get("client_id", ""), "redirect": rc.REDIRECT}
+        return {"stations": lire_stations(), "annonces": lire_annonces(cfg), "triple": triple,
+                "double": cfg.get("double", {}), "spotify": spotify, "generation": generation}
 
     def do_GET(self):
         chemin = urllib.parse.urlparse(self.path).path
@@ -172,6 +177,11 @@ class Admin(BaseHTTPRequestHandler):
             except ValueError as e:
                 return self.repondre(400, {"erreur": str(e)})
             return self.repondre(200, {"uri": uri, "titre": titre_spotify(uri)})
+        if chemin == "/api/spotify/playlists":
+            try:
+                return self.repondre(200, {"playlists": rc.mes_playlists()})
+            except rc.ErreurSpotify as e:
+                return self.repondre(400, {"erreur": str(e)})
         m = re.fullmatch(r"/voix/(st-[0-9a-f]{12}\.wav)", chemin)
         if m and (VOIX / m.group(1)).exists():
             return self.repondre(200, (VOIX / m.group(1)).read_bytes(), "audio/wav")
@@ -203,13 +213,43 @@ class Admin(BaseHTTPRequestHandler):
                     cfg = lire_config()
                     cfg["annonces"] = annonces
                     ecrire(CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+                elif chemin == "/api/spotify/debut":
+                    client_id = str(donnees.get("client_id", "")).strip()
+                    if not re.fullmatch(r"[0-9a-f]{32}", client_id):
+                        raise ValueError("Client ID invalide (32 caractères hexadécimaux)")
+                    url, verifier, state = rc.debut_connexion(client_id)
+                    connexion.clear()
+                    connexion.update(client_id=client_id, verifier=verifier, state=state)
+                    return self.repondre(200, {"url": url})
+                elif chemin == "/api/spotify/code":
+                    if not connexion:
+                        raise ValueError("cliquer d'abord sur « Se connecter à Spotify »")
+                    adresse = str(donnees.get("url", "")).strip()
+                    q = urllib.parse.parse_qs(urllib.parse.urlparse(adresse).query)
+                    if q.get("error"):
+                        raise ValueError(f"Spotify a refusé : {q['error'][0]}")
+                    if not q.get("code"):
+                        raise ValueError("adresse sans « code= » : copier toute l'adresse de la page")
+                    if q.get("state", [""])[0] != connexion["state"]:
+                        raise ValueError("cette adresse ne correspond pas à la dernière connexion : recommencer")
+                    rc.fin_connexion(connexion["client_id"], q["code"][0], connexion["verifier"])
+                    connexion.clear()
+                elif chemin == "/api/spotify/deconnecter":
+                    rc.AUTH.unlink(missing_ok=True)
+                elif chemin == "/api/double":
+                    cfg = lire_config()
+                    pid = str(donnees.get("playlist_id", "")).strip()
+                    if not re.fullmatch(r"[A-Za-z0-9]{22}", pid):
+                        raise ValueError("playlist invalide")
+                    cfg["double"] = {"playlist_id": pid, "playlist_nom": str(donnees.get("playlist_nom", ""))[:200]}
+                    ecrire(CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
                 elif chemin == "/api/voix":
                     if not generation["en_cours"]:
                         generation["en_cours"] = True
                         threading.Thread(target=generer_voix, daemon=True).start()
                 else:
                     return self.repondre(404, {"erreur": "introuvable"})
-        except (ValueError, TypeError) as e:
+        except (ValueError, TypeError, rc.ErreurSpotify) as e:
             return self.repondre(400, {"erreur": str(e)})
         self.repondre(200, self.etat())
 
@@ -224,6 +264,7 @@ PAGE = r"""<!doctype html>
 :root{--fond:#f6f5f2;--carte:#fff;--texte:#1d1d1f;--doux:#6e6e73;--bord:#dcdad5;--accent:#0a6c5a;--accent-txt:#fff;--alerte:#b4471f;--ok:#1d7a3a;--champ:#fff}
 @media (prefers-color-scheme:dark){:root{--fond:#161616;--carte:#222;--texte:#ececec;--doux:#a0a0a5;--bord:#3a3a3a;--accent:#3fb59a;--accent-txt:#06221c;--alerte:#ff9a6b;--ok:#6fd38a;--champ:#1a1a1a}}
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;background:var(--fond);color:var(--texte);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
 main{max-width:860px;margin:0 auto;padding:20px 16px 80px}
 h1{font-size:22px;margin:0 0 4px}
@@ -243,6 +284,11 @@ body.glisse-en-cours{user-select:none;cursor:grabbing}
 .champs{display:grid;grid-template-columns:1fr 1fr;gap:6px}
 .champs .url{grid-column:1/-1}
 .infos{grid-column:1/-1;display:flex;gap:10px;align-items:center;font-size:13px;color:var(--doux);flex-wrap:wrap}
+select{width:100%;font:inherit;color:var(--texte);background:var(--champ);border:1px solid var(--bord);border-radius:7px;padding:7px 9px}
+.aide{color:var(--doux);font-size:14px;margin:0 0 10px}
+ol.aide{padding-left:20px}
+.aide a{color:var(--accent)}
+code{background:var(--fond);border:1px solid var(--bord);border-radius:5px;padding:1px 5px;font-size:13px;user-select:all}
 input{width:100%;font:inherit;color:var(--texte);background:var(--champ);border:1px solid var(--bord);border-radius:7px;padding:7px 9px;min-width:0}
 input:focus{outline:2px solid var(--accent);outline-offset:-1px}
 button{font:inherit;cursor:pointer;border:1px solid var(--bord);background:var(--champ);color:var(--texte);border-radius:7px;padding:6px 12px}
@@ -295,6 +341,39 @@ pre{background:var(--champ);border:1px solid var(--bord);border-radius:7px;paddi
   <div id="annonces"></div>
   <div id="etatvoix" class="sous" style="margin:0"></div>
   <pre id="journal" hidden></pre>
+</section>
+
+<section>
+  <div class="tete"><h2>Double appui : ajouter à une playlist</h2></div>
+  <p class="aide">Deux appuis rapides ajoutent le titre en cours à une playlist Spotify : le morceau Spotify joué sur l'enceinte,
+    ou le titre diffusé par la radio quand il est connu (France Inter et les Fip sauf Pop et Hip-Hop ; titre du flux pour les autres).</p>
+  <div id="sp-deconnecte">
+    <ol class="aide">
+      <li>Sur <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">developer.spotify.com/dashboard</a>, créer une app
+        (API : <b>Web API</b>) avec l'adresse de redirection <code id="sp-redirect"></code>.</li>
+      <li>Copier son <b>Client ID</b> ici, puis se connecter.</li>
+      <li>Après l'autorisation, le navigateur affiche une page d'erreur sur 127.0.0.1 : c'est normal. Copier toute l'adresse de cette page et la coller ci-dessous.</li>
+    </ol>
+    <div class="ligne">
+      <label class="large">Client ID<input id="sp-client" placeholder="32 caractères" autocomplete="off"></label>
+      <button id="sp-connecter" class="prim">Se connecter à Spotify</button>
+    </div>
+    <div class="ligne" id="sp-etape2" hidden style="margin-top:10px">
+      <label class="large">Adresse de la page après autorisation<input id="sp-retour" placeholder="http://127.0.0.1:8888/callback?code=…"></label>
+      <button id="sp-valider" class="prim">Valider</button>
+    </div>
+  </div>
+  <div id="sp-connecte" hidden>
+    <div class="ligne" style="justify-content:space-between;align-items:center">
+      <span id="sp-nom"></span>
+      <button id="sp-deconnecter">Déconnecter</button>
+    </div>
+    <div class="ligne" style="margin-top:10px">
+      <label class="large">Playlist<select id="sp-playlist"><option>Chargement…</option></select></label>
+      <button id="sp-enr-playlist" class="prim">Enregistrer</button>
+    </div>
+  </div>
+  <div id="sp-actuelle" class="titre"></div>
 </section>
 
 <section>
@@ -426,11 +505,30 @@ function afficherGeneration(g) {
   $("#journal").scrollTop = 1e9;
 }
 
+function afficherSpotify(e) {
+  const sp = e.spotify, d = e.double || {};
+  $("#sp-redirect").textContent = sp.redirect;
+  $("#sp-deconnecte").hidden = sp.connecte; $("#sp-connecte").hidden = !sp.connecte;
+  if (!$("#sp-client").value) $("#sp-client").value = sp.client_id || "";
+  $("#sp-nom").textContent = sp.connecte ? `Connecté à Spotify : ${sp.nom}` : "";
+  $("#sp-actuelle").textContent = d.playlist_id ? `Playlist actuelle : ${d.playlist_nom || d.playlist_id}` : "Aucune playlist choisie.";
+  if (sp.connecte) chargerPlaylists(d.playlist_id);
+}
+async function chargerPlaylists(choisie) {
+  const sel = $("#sp-playlist");
+  try {
+    const r = await api("/api/spotify/playlists");
+    sel.innerHTML = '<option value="">— choisir —</option>' + r.playlists.map(p => `<option value="${esc(p.id)}">${esc(p.nom)}</option>`).join("");
+    if (choisie) sel.value = choisie;
+  } catch (err) { sel.innerHTML = "<option value=''>erreur</option>"; toast(err.message); }
+}
+
 function charger(e, avecTriple) {
   stations = e.stations; marquer(false); dessiner();
   if (avecTriple || !annoncesModifiees) { annonces = e.annonces; marquerAnnonces(false); dessinerAnnonces(); }
   afficherGeneration(e.generation);
   if (avecTriple) {
+    afficherSpotify(e);
     $("#uri").value = e.triple.uri;
     const s = Number(e.triple.debut_s) || 0;
     $("#debut").value = Math.floor(s / 60) + ":" + String(Math.round(s % 60)).padStart(2, "0");
@@ -486,6 +584,27 @@ $("#triple").onclick = async () => {
   catch (err) { toast(err.message); }
 };
 $("#uri").onchange = titre;
+$("#sp-connecter").onclick = async () => {
+  try {
+    const r = await api("/api/spotify/debut", {client_id: $("#sp-client").value});
+    window.open(r.url, "_blank", "noopener");
+    $("#sp-etape2").hidden = false; $("#sp-retour").focus();
+  } catch (err) { toast(err.message); }
+};
+$("#sp-valider").onclick = async () => {
+  try { const e = await api("/api/spotify/code", {url: $("#sp-retour").value}); $("#sp-retour").value = ""; $("#sp-etape2").hidden = true; afficherSpotify(e); toast("Spotify connecté"); }
+  catch (err) { toast(err.message); }
+};
+$("#sp-deconnecter").onclick = async () => {
+  if (!confirm("Déconnecter Spotify ? Le double appui ne fonctionnera plus.")) return;
+  try { afficherSpotify(await api("/api/spotify/deconnecter", {})); } catch (err) { toast(err.message); }
+};
+$("#sp-enr-playlist").onclick = async () => {
+  const sel = $("#sp-playlist");
+  if (!sel.value) { toast("Choisir une playlist"); return; }
+  try { const e = await api("/api/double", {playlist_id: sel.value, playlist_nom: sel.selectedOptions[0].textContent}); afficherSpotify(e); toast("Playlist enregistrée"); }
+  catch (err) { toast(err.message); }
+};
 window.onbeforeunload = e => { if (modifie || annoncesModifiees) { e.preventDefault(); return ""; } };
 
 api("/api/etat").then(e => { charger(e, true); if (e.generation.en_cours) suivreGeneration(); }).catch(err => toast(err.message));

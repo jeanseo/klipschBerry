@@ -3,6 +3,8 @@
 
 Appui court      : station suivante (ou reprise de la derniere si la radio est arretee).
                    Met d'abord Spotify en pause si Klipsch est l'appareil Spotify actif.
+Double appui     : ajoute le titre en cours (Spotify, ou radio si le titre est connu)
+                   a la playlist Spotify choisie dans radio-admin.
 Triple appui     : coupe radio/Spotify et lance le morceau Spotify de config.json
                    (par defaut « Le Paraguay n'est plus ce qu'il etait », Sardou, a 0:38).
 Maintien 1 s     : arret de la radio.
@@ -10,8 +12,8 @@ Maintien 5 s     : extinction du Pi. Un appui sur le bouton (GPIO3) le rallume.
 
 La radio s'arrete aussi quand Spotify se met a jouer sur l'enceinte.
 stations.tsv et config.json sont relus a chaud (modifies par radio-admin).
+Les appuis courts sont comptes : l'action part FENETRE_APPUIS s apres le dernier appui.
 """
-import hashlib
 import json
 import os
 import signal
@@ -22,28 +24,25 @@ from pathlib import Path
 
 from gpiozero import Button
 
+import radio_commun as rc
+
 GPIO = int(os.environ.get("RADIO_GPIO", "3"))   # GPIO3 : seule broche qui rallume un Pi 3 arrete
 DELAI = 1.5              # secondes de calme apres le dernier appui avant de lancer la station
 DELAI_EXTINCTION = 5.0   # secondes de maintien pour eteindre le Pi
-FENETRE_TRIPLE = 0.6     # secondes max entre deux appuis d'un triple appui
+FENETRE_APPUIS = 0.6     # secondes max entre deux appuis d'un double ou triple appui
 BASE = Path.home() / ".local/share/radio-bouton"
 ETAT = BASE / "derniere"
 FICHIER_STATIONS = BASE / "stations.tsv"
 CONFIG = BASE / "config.json"
 SOLOIST = "/usr/local/bin/soloist"
 TRIPLE_DEFAUT = {"uri": "spotify:track:249mprlF9YymTRuj65bRL5", "debut_s": 38}
-ANNONCES_DEFAUT = {"arret": "Radio arrêtée", "pret": "Radio prête", "extinction": "Extinction"}
 
 
 def lire_stations():
     return [l.split("\t") for l in FICHIER_STATIONS.read_text().splitlines() if l.strip()]
 
-def voix_texte(texte):
-    """Nom du fichier d'annonce : sha1 du texte lu (meme calcul que radio-voix et radio-admin)."""
-    return f"st-{hashlib.sha1(texte.strip().encode()).hexdigest()[:12]}.wav"
-
 def voix_station(station):
-    return voix_texte(station[2] if len(station) > 2 and station[2].strip() else station[0])
+    return rc.voix_texte(station[2] if len(station) > 2 and station[2].strip() else station[0])
 
 
 STATIONS = lire_stations()
@@ -55,8 +54,7 @@ voix = None        # processus pw-play de l'annonce en cours
 tenu = False       # le bouton a ete maintenu (l'appui ne compte pas comme court)
 eteint = False
 appuis = 0         # nombre d'appuis courts rapproches
-dernier_appui = 0.0
-index_avant = 0    # station avant la serie d'appuis (restauree apres un triple appui)
+compteur = None    # declenche l'action FENETRE_APPUIS s apres le dernier appui
 try:
     index = int(ETAT.read_text()) % len(STATIONS)
 except Exception:
@@ -94,8 +92,8 @@ def config_triple():
     return {**TRIPLE_DEFAUT, **lire_config().get("triple", {})}
 
 def annonce_systeme(cle):
-    """Fichier de l'annonce systeme (arret, pret, extinction), texte modifiable dans config.json."""
-    return voix_texte(lire_config().get("annonces", {}).get(cle) or ANNONCES_DEFAUT[cle])
+    """Fichier d'une annonce systeme, texte modifiable dans config.json."""
+    return rc.voix_texte(rc.texte_annonce(cle, lire_config()))
 
 
 # --- MPD et annonces -----------------------------------------------------
@@ -124,16 +122,33 @@ def lancer():
 
 # --- Spotify (soloist) ---------------------------------------------------
 
-def soloist_statut():
+def soloist_now():
     r = subprocess.run([SOLOIST, "ctl", "now", "--json"], capture_output=True, text=True, timeout=5)
-    return json.loads(r.stdout).get("status")
+    return json.loads(r.stdout)
+
+def soloist_statut():
+    return soloist_now().get("status")
+
+def spotify_actif():
+    st = subprocess.run([SOLOIST, "ctl", "status"], capture_output=True, text=True, timeout=5).stdout
+    return "active device: yes" in st
+
+def uri_dans(objet):
+    """Premiere URI spotify:track: trouvee dans la reponse de soloist."""
+    if isinstance(objet, str):
+        return objet if objet.startswith("spotify:track:") else None
+    valeurs = objet.values() if isinstance(objet, dict) else objet if isinstance(objet, list) else []
+    for v in valeurs:
+        u = uri_dans(v)
+        if u:
+            return u
+    return None
 
 def pause_spotify():
     """Met Spotify en pause, seulement si Klipsch est l'appareil Spotify actif
     (sinon on mettrait en pause la musique du telephone ou d'un autre appareil)."""
     try:
-        st = subprocess.run([SOLOIST, "ctl", "status"], capture_output=True, text=True, timeout=5).stdout
-        if "active device: yes" in st and soloist_statut() == "playing":
+        if spotify_actif() and soloist_statut() == "playing":
             subprocess.run([SOLOIST, "ctl", "pause"], capture_output=True, timeout=5)
             print("Spotify mis en pause", flush=True)
     except Exception as e:
@@ -213,30 +228,61 @@ def jouer_spotify(uri, debut_ms=0):
         print(f"lecture Spotify impossible : {e}", flush=True)
 
 def triple():
-    global index
     with verrou:
         if minuterie:
             minuterie.cancel()
         if voix and voix.poll() is None:
             voix.terminate()
         mpc("stop")
-        index = min(index_avant, len(STATIONS) - 1)   # les 2 premiers appuis ne font pas avancer les stations
     t = config_triple()
     debut_ms = int(float(t.get("debut_s") or 0) * 1000)
     threading.Thread(target=jouer_spotify, args=(t["uri"], debut_ms), daemon=True).start()
 
-def court():
-    global index, minuterie, appuis, dernier_appui, index_avant
-    maintenant = time.monotonic()
-    if maintenant - dernier_appui <= FENETRE_TRIPLE:
-        appuis += 1
-    else:
-        appuis, index_avant = 1, index
-    dernier_appui = maintenant
-    if appuis >= 3:
-        appuis = 0
-        triple()
-        return
+def titre_en_cours():
+    """(uri, description) du titre en cours, ou (None, raison)."""
+    try:
+        if spotify_actif():
+            now = soloist_now()
+            if now.get("status") == "playing":
+                uri = uri_dans(now)
+                return (uri, f"Spotify {uri}") if uri else (None, "Spotify : pas d'URI de titre")
+    except Exception as e:
+        print(f"soloist : {e}", flush=True)
+    if not en_lecture():
+        return None, "rien en lecture"
+    nom, url = STATIONS[index][:2]
+    t = rc.titre_radio(url)
+    if not t:
+        return None, f"{nom} : titre inconnu"
+    trouve = rc.chercher(*t)
+    if not trouve:
+        return None, f"{nom} : « {t[0]} - {t[1]} » introuvable sur Spotify"
+    return trouve[0], f"{nom} : {trouve[1]}"
+
+def double():
+    """Ajoute le titre en cours a la playlist Spotify de config.json."""
+    try:
+        playlist = (lire_config().get("double") or {}).get("playlist_id")
+        if not playlist:
+            raise rc.ErreurSpotify("aucune playlist choisie (interface web)")
+        uri, quoi = titre_en_cours()
+        if not uri:
+            print(f"double appui : {quoi}", flush=True)
+            annoncer(annonce_systeme("ajout_echec"))
+            return
+        if rc.dans_playlist(playlist, uri):
+            print(f"double appui : deja dans la playlist : {quoi}", flush=True)
+            annoncer(annonce_systeme("ajout_deja"))
+            return
+        rc.ajouter(playlist, uri)
+        print(f"double appui : ajoute : {quoi}", flush=True)
+        annoncer(annonce_systeme("ajout_ok"))
+    except Exception as e:
+        print(f"double appui impossible : {e}", flush=True)
+        annoncer(annonce_systeme("ajout_echec"))
+
+def simple():
+    global index, minuterie
     with verrou:
         recharger_stations()
         if (minuterie and minuterie.is_alive()) or en_lecture():
@@ -250,9 +296,43 @@ def court():
         minuterie = threading.Timer(DELAI, lancer)
         minuterie.start()
 
+def fin_appuis():
+    global appuis
+    n, appuis = appuis, 0
+    if eteint or n == 0:
+        return
+    print(f"{n} appui(s)", flush=True)
+    if n == 1:
+        simple()
+    elif n == 2:
+        double()
+    else:
+        triple()
+
+def court():
+    """Appui court : on attend FENETRE_APPUIS s pour savoir s'il est simple, double ou triple."""
+    global appuis, compteur
+    appuis += 1
+    if compteur:
+        compteur.cancel()
+    compteur = threading.Timer(FENETRE_APPUIS, fin_appuis)
+    compteur.start()
+
+def appuye():
+    """Bouton enfonce : on suspend le compte a rebours (le relachement le relance)."""
+    if compteur:
+        compteur.cancel()
+
+def annuler_appuis():
+    global appuis
+    if compteur:
+        compteur.cancel()
+    appuis = 0
+
 def arret_radio():
     global tenu
     tenu = True
+    annuler_appuis()   # un maintien annule les appuis courts qui le precedent
     with verrou:
         if minuterie:
             minuterie.cancel()
@@ -299,6 +379,7 @@ def annoncer_pret():
 
 
 bouton = Button(GPIO, pull_up=True, bounce_time=0.05, hold_time=1.0, hold_repeat=True)
+bouton.when_pressed = appuye
 bouton.when_held = maintenu
 bouton.when_released = relache
 threading.Thread(target=surveiller_spotify, daemon=True).start()

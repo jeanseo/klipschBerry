@@ -39,21 +39,19 @@ EOF
 cle() { printf '%s' "$1" | sha1sum | cut -c1-12; }
 
 # Textes a dire : stations (prononciation, sinon nom) puis annonces systeme de config.json
-TEXTES=$(python3 - "$BASE" <<'PY'
-import json, sys
+TEXTES=$(python3 - "$BASE" "$(dirname "$(readlink -f "$0")")" <<'PY'
+import sys
 from pathlib import Path
+sys.path.insert(0, sys.argv[2])
+import radio_commun as rc
 base = Path(sys.argv[1])
 for ligne in (base / "stations.tsv").read_text().splitlines():
     c = ligne.split("\t") + ["", ""]
     if c[0].strip():
         print((c[2].strip() or c[0]).strip())
-try:
-    annonces = json.loads((base / "config.json").read_text()).get("annonces", {})
-except Exception:
-    annonces = {}
-defaut = {"arret": "Radio arrêtée", "pret": "Radio prête", "extinction": "Extinction"}
-for cle, texte in defaut.items():
-    print((annonces.get(cle) or texte).strip())
+cfg = rc.lire_config()
+for cle in rc.ANNONCES_DEFAUT:
+    print(rc.texte_annonce(cle, cfg))
 PY
 )
 

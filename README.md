@@ -11,6 +11,7 @@ Raspberry Pi 3 B+ branché en USB sur une enceinte Klipsch, qui sert à la fois 
 | Geste | Pi allumé | Pi éteint |
 |---|---|---|
 | appui court | station suivante, annoncée par la voix (la radio démarre 1,5 s après le dernier appui) ; si la radio est arrêtée, reprise de la dernière station | démarre le Pi, puis « Radio prête » |
+| double appui rapide | ajoute le titre en cours à la playlist Spotify choisie dans l'interface web (voir plus bas) ; une annonce confirme : ajouté, déjà présent ou titre non trouvé | |
 | triple appui rapide | coupe la radio ou Spotify et lance le morceau Spotify choisi dans l'interface web (par défaut *Le Paraguay n'est plus ce qu'il était*, Michel Sardou, à partir de 0:38) | |
 | maintien 1 s | « Radio arrêtée » | |
 | maintien 5 s | « Extinction », puis arrêt propre du Pi | |
@@ -41,11 +42,29 @@ Le GPIO3 est la seule broche qui peut rallumer un Pi 3 arrêté. L'I2C doit donc
 - ajouter, supprimer, renommer et réordonner les stations, modifier l'url des flux, la prononciation (texte lu à la place du nom), tester un flux dans le navigateur ;
 - modifier les annonces système (« Radio arrêtée », « Radio prête », « Extinction ») ;
 - générer les annonces vocales manquantes et les écouter ;
+- connecter l'API Spotify et choisir la playlist du double appui ;
 - choisir le morceau du triple appui (lien `open.spotify.com`, URI `spotify:…` ou identifiant ; morceau, album ou playlist) et la seconde de départ.
 
 `radio-bouton` relit `stations.tsv` et `config.json` à chaque appui : rien à redémarrer. Toutes les annonces sont nommées d'après le texte lu (`st-<sha1>.wav`), donc réordonner ne demande pas de régénérer. L'interface n'a pas de mot de passe : ne pas l'exposer hors du réseau local.
 
 Après des modifications faites dans l'interface, `./pull.sh` les rapatrie dans le dépôt. `./deploy.sh` refuse d'écraser des modifications non rapatriées (sauf `--force`).
+
+### Double appui : ajouter le titre en cours à une playlist
+
+Les appuis courts sont comptés : l'action part 0,6 s après le dernier appui. Un appui simple réagit donc avec 0,6 s de retard, et pour faire défiler les stations il faut laisser plus de 0,6 s entre deux appuis.
+
+Le titre en cours vient :
+
+- de Spotify, si l'enceinte est l'appareil Spotify actif et joue ;
+- sinon de la radio : API « livemeta » de Radio France pour France Inter et les Fip (sauf Fip Pop et Fip Hip-Hop, sans données publiques), titre ICY du flux pour les autres radios. Le titre est ensuite cherché sur Spotify, en vérifiant l'artiste.
+
+L'ajout passe par l'API web Spotify, qui demande une app développeur (gratuite, compte Premium requis) :
+
+1. sur [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard), créer une app, API « Web API », adresse de redirection `http://127.0.0.1:8888/callback` ;
+2. dans l'interface web, coller le Client ID, cliquer sur « Se connecter à Spotify », autoriser, puis coller l'adresse de la page d'erreur (127.0.0.1) qui s'affiche ensuite ;
+3. choisir la playlist (seules les playlists dont on est propriétaire ou collaboratives sont proposées).
+
+Les jetons sont dans `~/.local/share/radio-bouton/spotify-auth.json` sur le Pi (hors dépôt).
 
 ## Contenu du dépôt
 
@@ -55,12 +74,13 @@ Les fichiers sont rangés au même endroit que sur le Pi : `home/` correspond à
 |---|---|
 | `home/.local/bin/radio-bouton` | lit le bouton, pilote MPD, se coordonne avec Spotify (service `radio-bouton.service`) |
 | `home/.local/bin/radio-voix` | génère les annonces `.wav` manquantes avec Piper à partir de `stations.tsv` (`--tout` : toutes) |
+| `home/.local/bin/radio_commun.py` | code partagé : annonces par défaut, titre en cours des radios, API web Spotify |
 | `home/.local/bin/radio-admin` | interface web d'administration, port 80 (service `radio-admin.service`) |
 | `etc/sysctl.d/50-radio-admin.conf` | autorise les services utilisateur à écouter sur le port 80 |
 | `home/.local/bin/soloist-update` | met à jour Soloist (ses builds expirent au bout de 90 jours), lancé chaque semaine par `soloist-update.timer` |
 | `home/.local/share/radio-bouton/stations.tsv` | les stations, dans l'ordre du cycle : `nom<TAB>url[<TAB>prononciation]` ; la 3ᵉ colonne, facultative, est le texte lu par la voix à la place du nom (ex. « Fip Grouve ») |
 | `home/.config/mpd/mpd.conf` | MPD en service utilisateur, sortie PipeWire, port 6600 |
-| `home/.local/share/radio-bouton/config.json` | morceau Spotify du triple appui (`triple` : `uri`, `debut_s`) et textes des annonces système (`annonces` : `arret`, `pret`, `extinction`) |
+| `home/.local/share/radio-bouton/config.json` | morceau Spotify du triple appui (`triple` : `uri`, `debut_s`) textes des annonces système (`annonces`) et playlist du double appui (`double`) |
 | `home/.config/systemd/user/*.service` | services utilisateur : `radio-bouton`, `radio-admin`, `soloist`, `soloist-update` |
 | `etc/udev/rules.d/90-klipsch.rules` | crée l'unité `dev-klipsch.device` quand l'enceinte USB apparaît, et lance `soloist` |
 | `deploy.sh` | envoie le dépôt sur le Pi et redémarre `mpd` et `radio-bouton` |
@@ -68,7 +88,7 @@ Les fichiers sont rangés au même endroit que sur le Pi : `home/` correspond à
 
 Certains éléments sont volontairement **absents** du dépôt :
 
-- les identifiants Spotify (`~/.local/share/soloist/`) ;
+- les identifiants Spotify (`~/.local/share/soloist/` et `~/.local/share/radio-bouton/spotify-auth.json`) ;
 - le binaire `soloist` ;
 - le modèle de voix Piper et son environnement Python ;
 - les annonces `.wav`.
