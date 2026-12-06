@@ -6,7 +6,7 @@ Appui court      : station suivante (ou reprise de la derniere si la radio est a
 Double appui     : ajoute le titre en cours (Spotify, ou radio si le titre est connu)
                    a la playlist Spotify choisie dans radio-admin.
 Triple appui     : coupe radio/Spotify et lance le morceau Spotify de config.json
-                   (par defaut « Le Paraguay n'est plus ce qu'il etait », Sardou, a 0:38).
+                   (choisi dans radio-admin ; rien si aucun morceau n'est choisi).
 Maintien 1 s     : arret de la radio.
 Maintien 5 s     : extinction du Pi. Un appui sur le bouton (GPIO3) le rallume.
 
@@ -39,7 +39,6 @@ ETAT = BASE / "derniere"
 FICHIER_STATIONS = BASE / "stations.tsv"
 CONFIG = BASE / "config.json"
 SOLOIST = "/usr/local/bin/soloist"
-TRIPLE_DEFAUT = {"uri": "spotify:track:249mprlF9YymTRuj65bRL5", "debut_s": 38}
 
 
 def lire_stations():
@@ -94,7 +93,7 @@ def lire_config():
         return {}
 
 def config_triple():
-    return {**TRIPLE_DEFAUT, **lire_config().get("triple", {})}
+    return lire_config().get("triple") or {}
 
 def annonce_systeme(cle):
     """Fichier d'une annonce systeme, texte modifiable dans config.json."""
@@ -286,6 +285,9 @@ def triple():
             voix.terminate()
         stopper()
     t = config_triple()
+    if not t.get("uri"):
+        print("triple appui : aucun morceau choisi (interface web)", flush=True)
+        return
     debut_ms = int(float(t.get("debut_s") or 0) * 1000)
     threading.Thread(target=jouer_spotify, args=(t["uri"], debut_ms), daemon=True).start()
 

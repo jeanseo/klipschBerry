@@ -12,7 +12,7 @@ Raspberry Pi 3 B+ branché en USB sur une enceinte Klipsch, qui sert à la fois 
 |---|---|---|
 | appui court | station suivante, annoncée par la voix (la radio démarre 1,5 s après le dernier appui) ; si la radio est arrêtée, reprise de la dernière station | démarre le Pi, puis « Radio prête » |
 | double appui rapide | ajoute le titre en cours à la playlist Spotify choisie dans l'interface web (voir plus bas) ; une annonce confirme : ajouté, déjà présent ou titre non trouvé | |
-| triple appui rapide | coupe la radio ou Spotify et lance le morceau Spotify choisi dans l'interface web (par défaut *Le Paraguay n'est plus ce qu'il était*, Michel Sardou, à partir de 0:38) | |
+| triple appui rapide | coupe la radio ou Spotify et lance le morceau Spotify choisi dans l'interface web, à partir de la seconde de départ réglée | |
 | maintien 1 s | « Radio arrêtée » | |
 | maintien 5 s | « Extinction », puis arrêt propre du Pi | |
 

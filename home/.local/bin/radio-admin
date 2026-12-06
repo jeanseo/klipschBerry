@@ -33,7 +33,6 @@ CONFIG = BASE / "config.json"
 VOIX = BASE / "voix"
 PLAYLIST = Path.home() / ".config/mpd/playlists/radios.m3u"
 RADIO_VOIX = Path.home() / ".local/bin/radio-voix"
-TRIPLE_DEFAUT = {"uri": "spotify:track:249mprlF9YymTRuj65bRL5", "debut_s": 38}
 ANNONCES_DEFAUT, ANNONCES_LIBELLES = rc.ANNONCES_DEFAUT, rc.ANNONCES_LIBELLES
 
 VOLUME_DEFAUT = 60   # meme valeur que radio-bouton
@@ -113,7 +112,7 @@ def lire_config():
     try:
         return json.loads(CONFIG.read_text())
     except Exception:
-        return {"triple": dict(TRIPLE_DEFAUT)}
+        return {}
 
 def normaliser_spotify(valeur):
     """Lien open.spotify.com, URI spotify:... ou identifiant seul -> URI."""
@@ -254,7 +253,7 @@ class Admin(BaseHTTPRequestHandler):
 
     def etat(self):
         cfg = lire_config()
-        triple = {**TRIPLE_DEFAUT, **cfg.get("triple", {})}
+        triple = {"uri": "", "debut_s": 0, **cfg.get("triple", {})}
         auth = rc.lire_auth()
         spotify = {"connecte": bool(auth.get("refresh_token")), "nom": auth.get("nom", ""),
                    "client_id": auth.get("client_id") or connexion.get("client_id", ""), "redirect": rc.REDIRECT}
@@ -566,7 +565,7 @@ pre{background:var(--champ);border:1px solid var(--bord);border-radius:7px;paddi
     <label class="large">Lien ou identifiant Spotify (morceau, album, playlist)
       <input id="uri" placeholder="https://open.spotify.com/track/…"></label>
     <label style="width:110px">Départ (m:ss)
-      <input id="debut" placeholder="0:38"></label>
+      <input id="debut" placeholder="0:00"></label>
     <button id="triple" class="prim">Enregistrer</button>
   </div>
   <div id="titre" class="titre"></div>
