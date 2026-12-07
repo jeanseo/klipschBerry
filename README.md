@@ -39,7 +39,7 @@ Le GPIO3 est la seule broche qui peut rallumer un Pi 3 arrêté. L'I2C doit donc
 
 **http://jean-klipsch.local** (ou http://192.168.1.37), depuis le réseau local :
 
-- ajouter, supprimer, renommer et réordonner les stations, régler leur volume, modifier l'url des flux, la prononciation (texte lu à la place du nom), tester un flux dans le navigateur ;
+- ajouter, supprimer, renommer et réordonner les stations, les activer ou les désactiver (une station désactivée est sautée par le bouton), régler leur volume, modifier l'url des flux, la prononciation (texte lu à la place du nom), tester un flux dans le navigateur ;
 - modifier les annonces système (« Radio arrêtée », « Radio prête », « Extinction ») ;
 - générer les annonces vocales manquantes et les écouter ;
 - connecter l'API Spotify et choisir la playlist du double appui, saisir la clé OpenAPI Radio France ;
@@ -87,6 +87,7 @@ Les jetons sont dans `~/.local/share/radio-bouton/spotify-auth.json` sur le Pi (
 
 - **Reprise des flux** : si la radio s'arrête sans qu'on l'ait demandé (coupure Wi-Fi, flux en panne), `radio-bouton` la relance, avec une attente croissante entre les essais (10 s, 20 s, 40 s… jusqu'à 5 min). Les coupures et reprises apparaissent dans le journal.
 - **Expiration de Soloist** : les builds expirent 90 jours après leur compilation. L'onglet Journal de l'interface affiche la version, la date d'expiration, le résultat de la dernière mise à jour (noté par `soloist-update` dans `~/.local/share/radio-bouton/soloist-update.json`) et permet de lancer une mise à jour. Un bandeau d'alerte apparaît quand il reste moins de 14 jours ou que la dernière mise à jour a échoué.
+- **Nom sur le réseau** (`jean-klipsch.local`) : Avahi ne publie qu'en IPv4 (`etc/avahi/avahi-daemon.conf`). En IPv6, le changement d'adresse juste après la connexion Wi-Fi lui faisait croire que son nom était déjà pris : il se renommait `Jean-Klipsch-2.local` et l'interface web n'était plus joignable par son nom. En plus, `avahi-nom.timer` vérifie le nom toutes les 5 minutes et redémarre Avahi s'il a changé.
 - **Carte SD** : on limite les écritures plutôt que de passer le système en lecture seule, car `config.json`, les annonces et les jetons Spotify (renouvelés à chaque connexion) doivent être conservés.
   - journal système en mémoire (réglage par défaut de Raspberry Pi OS), racine montée en `noatime` ;
   - swap uniquement compressé en RAM, sans fichier sur la carte (`etc/rpi/swap.conf.d/90-klipsch.conf`) ;
@@ -106,8 +107,10 @@ Les fichiers sont rangés au même endroit que sur le Pi : `home/` correspond à
 | `etc/sysctl.d/50-radio-admin.conf` | autorise les services utilisateur à écouter sur le port 80 |
 | `etc/rpi/swap.conf.d/90-klipsch.conf` | swap en RAM seulement (zram), sans fichier sur la carte SD |
 | `etc/cloud/cloud-init.disabled` | désactive cloud-init après l'installation |
+| `etc/avahi/avahi-daemon.conf` | Avahi (nom `.local`) en IPv4 seulement |
+| `etc/systemd/system/avahi-nom.*` | toutes les 5 minutes, redémarre Avahi s'il a perdu le nom du Pi |
 | `home/.local/bin/soloist-update` | met à jour Soloist (ses builds expirent au bout de 90 jours), lancé chaque semaine par `soloist-update.timer` |
-| `home/.local/share/radio-bouton/stations.tsv` | les stations, dans l'ordre du cycle : `nom<TAB>url[<TAB>prononciation[<TAB>volume]]` ; la prononciation est le texte lu par la voix à la place du nom (ex. « Fip Grouve »), le volume est en % du maximum (60 par défaut, à peu près l'ancien niveau) |
+| `home/.local/share/radio-bouton/stations.tsv` | les stations, dans l'ordre du cycle : `nom<TAB>url[<TAB>prononciation[<TAB>volume[<TAB>actif]]]` ; la prononciation est le texte lu par la voix à la place du nom (ex. « Fip Grouve »), le volume est en % du maximum (60 par défaut, à peu près l'ancien niveau), `actif` vaut `0` pour une station désactivée (vide = active) |
 | `home/.config/mpd/mpd.conf` | MPD en service utilisateur, sortie PipeWire, port 6600, volume logiciel (volume par station) |
 | `home/.config/wireplumber/wireplumber.conf.d/90-klipsch-mpd.conf` | le flux de MPD sort toujours à 100 % dans PipeWire, sans reprendre le volume mémorisé pour les flux « musique » (partagé avec Spotify) ; après modification, redémarrer `wireplumber` puis `mpd` (MPD garde en mémoire le dernier volume imposé) |
 | `home/.local/share/radio-bouton/config.json` | morceau Spotify du triple appui (`triple` : `uri`, `debut_s`), textes des annonces système (`annonces`), playlist du double appui (`double`), délai de l'arrêt automatique (`arret_auto_min`) |

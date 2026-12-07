@@ -70,20 +70,26 @@ def lire_stations():
     for ligne in STATIONS.read_text().splitlines():
         if not ligne.strip():
             continue
-        c = ligne.split("\t") + ["", "", ""]
+        c = ligne.split("\t") + ["", "", "", ""]
         try:
             volume = max(0, min(100, int(c[3])))
         except ValueError:
             volume = VOLUME_DEFAUT
-        st = {"nom": c[0].strip(), "url": c[1].strip(), "prononciation": c[2].strip(), "volume": volume}
+        st = {"nom": c[0].strip(), "url": c[1].strip(), "prononciation": c[2].strip(), "volume": volume,
+              "actif": c[4].strip() != "0"}
         st["voix"] = fichier_voix(texte_lu(st))
         st["voix_ok"] = (VOIX / st["voix"]).exists()
         stations.append(st)
     return stations
 
 def ecrire_stations(stations):
+    # une station qui reste desactivee garde ses reglages : seule la reactivation est permise
+    inactives = {s["nom"]: s for s in lire_stations() if not s["actif"]}
     propre = []
     for st in stations:
+        ancienne = inactives.get(" ".join(str(st.get("nom", "")).split()))
+        if ancienne and not st.get("actif", True):
+            st = ancienne
         nom = " ".join(str(st.get("nom", "")).split())
         url = str(st.get("url", "")).strip()
         pron = " ".join(str(st.get("prononciation", "")).split())
@@ -97,9 +103,12 @@ def ecrire_stations(stations):
             raise ValueError(f"volume invalide pour « {nom} »")
         if not 0 <= volume <= 100:
             raise ValueError(f"volume de « {nom} » entre 0 et 100")
-        propre.append([nom, url, pron if pron and pron != nom else "", str(volume)])
+        propre.append([nom, url, pron if pron and pron != nom else "", str(volume),
+                       "" if st.get("actif", True) else "0"])
     if not propre:
         raise ValueError("il faut au moins une station")
+    if all(s[4] == "0" for s in propre):
+        raise ValueError("il faut au moins une station active")
     def ligne(c):   # colonnes vides en fin de ligne omises
         while c and not c[-1]:
             c = c[:-1]
@@ -407,6 +416,8 @@ section{background:var(--carte);border:1px solid var(--bord);border-radius:12px;
 .station.glisse .poignee{cursor:grabbing;color:var(--accent)}
 body.glisse-en-cours{user-select:none;cursor:grabbing}
 .station:first-of-type{border-top:0}
+.station.inactive .champs input:not([type]),.station.inactive .num,.station.inactive .vol,.station.inactive .lien,.station.inactive [data-x]{opacity:.45}
+.station.inactive .poignee{cursor:not-allowed}.station.inactive .poignee:hover{background:none;color:var(--doux)}
 .num{color:var(--doux);font-variant-numeric:tabular-nums;padding-top:8px;text-align:right}
 .champs{display:grid;grid-template-columns:1fr 1fr;gap:6px}
 .champs .url{grid-column:1/-1}
@@ -641,7 +652,7 @@ function dessinerAnnonces() {
 function dessiner() {
   const l = $("#liste"); l.innerHTML = "";
   stations.forEach((st, i) => {
-    const d = document.createElement("div"); d.className = "station";
+    const d = document.createElement("div"); d.className = "station" + (st.actif === false ? " inactive" : "");
     const voix = st.voix_ok === undefined ? '<span class="badge-non">voix : enregistrer puis générer</span>'
       : st.voix_ok ? `<span class="badge-ok">voix prête</span> <button class="lien" data-voix>${lecture === "v" + i ? "■ arrêter" : "▶ écouter l'annonce"}</button>`
       : '<span class="badge-non">voix à générer</span>';
@@ -652,11 +663,22 @@ function dessiner() {
         <input data-c="nom" placeholder="Nom" value="${esc(st.nom)}" aria-label="Nom">
         <input data-c="prononciation" placeholder="Prononciation (${esc(st.nom || "facultatif")})" value="${esc(st.prononciation)}" aria-label="Prononciation">
         <input class="url" data-c="url" placeholder="https://… url du flux" value="${esc(st.url)}" aria-label="URL du flux">
-        <div class="infos"><label class="vol" title="Volume de la station (100 % = maximum ; 60 % ≈ ancien niveau)">Volume
+        <div class="infos"><label class="coche" title="Une station désactivée est sautée par le bouton"><input type="checkbox" data-actif${st.actif === false ? "" : " checked"}>Active</label>
+          <label class="vol" title="Volume de la station (100 % = maximum ; 60 % ≈ ancien niveau)">Volume
           <input type="range" min="10" max="100" step="5" data-vol value="${st.volume ?? 60}"><span data-volv>${st.volume ?? 60} %</span></label>
           ${voix}<button class="lien" data-flux>${lecture === "f" + i ? "■ arrêter le flux" : "▶ tester le flux"}</button></div>
       </div>
       <button class="ico" data-x title="Supprimer">✕</button>`;
+    const actif = d.querySelector("[data-actif]");
+    actif.onchange = () => {
+      st.actif = actif.checked;
+      if (!st.actif && (lecture === "f" + i || lecture === "v" + i)) { audio.pause(); lecture = null; }
+      marquer(true); dessiner();
+    };
+    if (st.actif === false) {   // station desactivee : seule la case « Active » reste modifiable
+      d.querySelectorAll("input:not([data-actif]), button").forEach(el => { el.disabled = true; });
+      d.querySelector(".poignee").title = "Réactiver la station pour la déplacer";
+    }
     const vol = d.querySelector("[data-vol]");
     vol.oninput = () => { st.volume = Number(vol.value); d.querySelector("[data-volv]").textContent = vol.value + " %"; marquer(true); };
     d.querySelectorAll("input[data-c]").forEach(inp => inp.oninput = () => {
@@ -664,7 +686,7 @@ function dessiner() {
       if (inp.dataset.c !== "url") delete st.voix_ok;
       marquer(true);
     });
-    d.querySelector(".poignee").onpointerdown = e => glisser(e, d);
+    d.querySelector(".poignee").onpointerdown = e => { if (st.actif !== false) glisser(e, d); };
     d.querySelector("[data-x]").onclick = () => { if (confirm(`Supprimer « ${st.nom} » ?`)) { stations.splice(i, 1); marquer(true); dessiner(); } };
     d.querySelector("[data-flux]").onclick = () => jouer(st.url, "f" + i);
     const v = d.querySelector("[data-voix]"); if (v) v.onclick = () => jouer("/voix/" + st.voix, "v" + i);

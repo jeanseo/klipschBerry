@@ -42,7 +42,10 @@ SOLOIST = "/usr/local/bin/soloist"
 
 
 def lire_stations():
-    return [l.split("\t") for l in FICHIER_STATIONS.read_text().splitlines() if l.strip()]
+    """Stations actives du cycle (5e colonne « 0 » = desactivee ; toutes si aucune n'est active)."""
+    toutes = [l.split("\t") for l in FICHIER_STATIONS.read_text().splitlines() if l.strip()]
+    actives = [s for s in toutes if not (len(s) > 4 and s[4].strip() == "0")]
+    return actives or toutes
 
 def voix_station(station):
     return rc.voix_texte(station[2] if len(station) > 2 and station[2].strip() else station[0])

@@ -1,0 +1,8 @@
+[Unit]
+Description=Redemarre Avahi s'il a perdu le nom du Pi (Jean-Klipsch-2.local au lieu de Jean-Klipsch.local)
+After=avahi-daemon.service
+
+[Service]
+Type=oneshot
+# busctl repond par exemple : s "Jean-Klipsch.local" (les . du motif remplacent les guillemets)
+ExecStart=/bin/sh -c 'r=$$(busctl call org.freedesktop.Avahi / org.freedesktop.Avahi.Server GetHostNameFqdn) || exit 0; echo "$$r" | grep -qix "s .$$(hostname).local." && exit 0; echo "nom mDNS $$r au lieu de $$(hostname).local : redemarrage d avahi-daemon"; systemctl restart --no-block avahi-daemon'
