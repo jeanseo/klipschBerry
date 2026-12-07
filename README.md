@@ -42,7 +42,7 @@ Le GPIO3 est la seule broche qui peut rallumer un Pi 3 arrêté. L'I2C doit donc
 - ajouter, supprimer, renommer et réordonner les stations, régler leur volume, modifier l'url des flux, la prononciation (texte lu à la place du nom), tester un flux dans le navigateur ;
 - modifier les annonces système (« Radio arrêtée », « Radio prête », « Extinction ») ;
 - générer les annonces vocales manquantes et les écouter ;
-- connecter l'API Spotify et choisir la playlist du double appui ;
+- connecter l'API Spotify et choisir la playlist du double appui, saisir la clé OpenAPI Radio France ;
 - délai de l'**arrêt automatique** quand l'enceinte est éteinte ;
 - onglet **Journal** : messages des services (`radio-bouton`, `radio-admin`, `soloist`, `mpd`, `soloist-update`) depuis le démarrage du Pi, avec leur état, un filtre et l'actualisation automatique ;
 - choisir le morceau du triple appui (lien `open.spotify.com`, URI `spotify:…` ou identifiant ; morceau, album ou playlist) et la seconde de départ.
@@ -58,7 +58,10 @@ Les appuis courts sont comptés : l'action part 0,6 s après le dernier appui. U
 Le titre en cours vient :
 
 - de Spotify, si l'enceinte est l'appareil Spotify actif et joue ;
-- sinon de la radio : API « livemeta » de Radio France pour France Inter et les Fip (sauf Fip Pop et Fip Hip-Hop, sans données publiques), titre ICY du flux pour les autres radios. Le titre est ensuite cherché sur Spotify, en vérifiant l'artiste.
+- sinon de la radio, pour France Inter et les Fip : [OpenAPI Radio France](https://developers.radiofrance.fr) (GraphQL, clé personnelle à saisir dans l'interface web, 1000 requêtes par jour), puis en secours l'API publique « livemeta » (qui n'a ni Fip Pop ni Fip Hip-Hop) ;
+- pour les autres radios, du titre ICY du flux.
+
+Le titre est ensuite cherché sur Spotify, en vérifiant l'artiste.
 
 L'ajout passe par l'API web Spotify, qui demande une app développeur (gratuite, compte Premium requis) :
 
@@ -66,7 +69,7 @@ L'ajout passe par l'API web Spotify, qui demande une app développeur (gratuite,
 2. dans l'interface web, coller le Client ID, cliquer sur « Se connecter à Spotify », autoriser, puis coller l'adresse de la page d'erreur (127.0.0.1) qui s'affiche ensuite ;
 3. choisir la playlist (seules les playlists dont on est propriétaire ou collaboratives sont proposées).
 
-Les jetons sont dans `~/.local/share/radio-bouton/spotify-auth.json` sur le Pi (hors dépôt).
+Les jetons sont dans `~/.local/share/radio-bouton/spotify-auth.json` sur le Pi (hors dépôt), la clé OpenAPI Radio France dans `~/.local/share/radio-bouton/radiofrance-cle`.
 
 ## Économie d'énergie
 
@@ -98,7 +101,7 @@ Les fichiers sont rangés au même endroit que sur le Pi : `home/` correspond à
 |---|---|
 | `home/.local/bin/radio-bouton` | lit le bouton, pilote MPD, se coordonne avec Spotify (service `radio-bouton.service`) |
 | `home/.local/bin/radio-voix` | génère les annonces `.wav` manquantes avec Piper à partir de `stations.tsv` (`--tout` : toutes) |
-| `home/.local/bin/radio_commun.py` | code partagé : annonces par défaut, titre en cours des radios, API web Spotify |
+| `home/.local/bin/radio_commun.py` | code partagé : annonces par défaut, titre en cours des radios (API Radio France), API web Spotify |
 | `home/.local/bin/radio-admin` | interface web d'administration, port 80 (service `radio-admin.service`) |
 | `etc/sysctl.d/50-radio-admin.conf` | autorise les services utilisateur à écouter sur le port 80 |
 | `etc/rpi/swap.conf.d/90-klipsch.conf` | swap en RAM seulement (zram), sans fichier sur la carte SD |
@@ -116,6 +119,7 @@ Les fichiers sont rangés au même endroit que sur le Pi : `home/` correspond à
 Certains éléments sont volontairement **absents** du dépôt :
 
 - les identifiants Spotify (`~/.local/share/soloist/` et `~/.local/share/radio-bouton/spotify-auth.json`) ;
+- la clé OpenAPI Radio France (`~/.local/share/radio-bouton/radiofrance-cle`) ;
 - le binaire `soloist` ;
 - le modèle de voix Piper et son environnement Python ;
 - les annonces `.wav`.

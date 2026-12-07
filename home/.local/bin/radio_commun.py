@@ -1,7 +1,7 @@
 """Code partage par radio-bouton, radio-admin et radio-voix.
 
 - textes par defaut des annonces systeme et nom des fichiers de voix
-- titre en cours sur une radio (API livemeta de Radio France, sinon titre ICY via MPD)
+- titre en cours sur une radio (OpenAPI puis livemeta de Radio France, sinon titre ICY via MPD)
 - API web Spotify (OAuth PKCE) : recherche d'un titre, ajout a une playlist
 """
 import base64
@@ -21,6 +21,7 @@ from pathlib import Path
 BASE = Path.home() / ".local/share/radio-bouton"
 CONFIG = BASE / "config.json"
 AUTH = BASE / "spotify-auth.json"   # jetons Spotify : secret, hors depot
+CLE_RF = BASE / "radiofrance-cle"   # cle OpenAPI Radio France : secret, hors depot
 
 ANNONCES_DEFAUT = {
     "arret": "Radio arrêtée",
@@ -66,8 +67,17 @@ def lire_json_url(url, timeout=6, **kw):
 
 # --- titre en cours sur les radios ----------------------------------------
 
-# webradios Radio France -> identifiant livemeta (verifies en decembre 2026 ;
-# Fip Pop et Fip Hip-Hop n'ont pas de metadonnees publiques)
+# webradios Radio France -> station de l'OpenAPI (GraphQL, cle personnelle, 1000 requetes/jour)
+OPENAPI = "https://openapi.radiofrance.fr/v1/graphql"
+RF_OPENAPI = {
+    "franceinter": "FRANCEINTER", "fip": "FIP", "fiprock": "FIP_ROCK", "fipjazz": "FIP_JAZZ",
+    "fipgroove": "FIP_GROOVE", "fipworld": "FIP_WORLD", "fipnouveautes": "FIP_NOUVEAUTES",
+    "fipreggae": "FIP_REGGAE", "fipelectro": "FIP_ELECTRO", "fipmetal": "FIP_METAL",
+    "fippop": "FIP_POP", "fiphiphop": "FIP_HIP_HOP", "mouv": "MOUV", "franceculture": "FRANCECULTURE",
+    "francemusique": "FRANCEMUSIQUE", "franceinfo": "FRANCEINFO",
+}
+# webradios Radio France -> identifiant livemeta, API publique utilisee sans cle ou en secours
+# (verifies en decembre 2026 ; Fip Pop et Fip Hip-Hop n'y ont pas de metadonnees)
 RADIOFRANCE = {
     "franceinter": 1, "fip": 7, "fiprock": 64, "fipjazz": 65, "fipgroove": 66, "fipworld": 69,
     "fipnouveautes": 70, "fipreggae": 71, "fipelectro": 74, "fipmetal": 77,
@@ -75,9 +85,66 @@ RADIOFRANCE = {
 LATENCE_FLUX = 10   # secondes de retard approximatif du flux sur le direct
 
 
-def titre_radiofrance(url_flux):
+class ErreurRadioFrance(Exception):
+    pass
+
+
+def lire_cle_rf():
+    try:
+        return CLE_RF.read_text().strip()
+    except OSError:
+        return ""
+
+
+def ecrire_cle_rf(cle):
+    if not cle:
+        CLE_RF.unlink(missing_ok=True)
+        return
+    tmp = CLE_RF.with_suffix(".tmp")
+    tmp.write_text(cle + "\n")
+    os.chmod(tmp, 0o600)
+    tmp.replace(CLE_RF)
+
+
+def openapi(requete, cle=None):
+    """Requete GraphQL sur l'OpenAPI Radio France ; renvoie data."""
+    cle = cle or lire_cle_rf()
+    if not cle:
+        raise ErreurRadioFrance("pas de clé OpenAPI Radio France")
+    try:
+        d = lire_json_url(OPENAPI, data=json.dumps({"query": requete}).encode(),
+                          headers={"Content-Type": "application/json", "X-Token": cle})
+    except urllib.error.HTTPError as e:
+        raise ErreurRadioFrance("clé OpenAPI refusée" if e.code in (401, 403) else f"OpenAPI : HTTP {e.code}")
+    if d.get("errors"):
+        raise ErreurRadioFrance(f"OpenAPI : {d['errors'][0].get('message')}")
+    return d.get("data") or {}
+
+
+def _slug(url_flux):
     m = re.search(r"icecast\.radiofrance\.fr/([a-z]+)-", url_flux)
-    sid = RADIOFRANCE.get(m.group(1)) if m else None
+    return m.group(1) if m else None
+
+
+def titre_openapi(slug):
+    """(artiste, titre) d'apres la grille des 20 dernieres minutes, en tenant compte du retard du flux."""
+    station = RF_OPENAPI.get(slug)
+    if station is None or not lire_cle_rf():
+        return None
+    maintenant = int(time.time()) - LATENCE_FLUX
+    d = openapi(f"{{ grid(start: {maintenant - 1200}, end: {maintenant + 60}, station: {station}, includeTracks: true)"
+                " { ... on TrackStep { start end track { title mainArtists } } } }")
+    for s in reversed([s for s in d.get("grid") or [] if s.get("track")]):
+        if s["start"] <= maintenant <= s["end"] + 5:
+            artistes = ", ".join(s["track"].get("mainArtists") or [])
+            if s["track"].get("title") and artistes:
+                return artistes, s["track"]["title"]
+            return None
+    return None
+
+
+def titre_livemeta(slug):
+    sid = RADIOFRANCE.get(slug)
     if sid is None:
         return None
     d = lire_json_url(f"https://api.radiofrance.fr/livemeta/pull/{sid}")
@@ -104,12 +171,15 @@ def titre_icy():
 
 
 def titre_radio(url_flux):
-    try:
-        t = titre_radiofrance(url_flux)
-        if t:
-            return t
-    except Exception as e:
-        print(f"livemeta Radio France : {e}", flush=True)
+    slug = _slug(url_flux)
+    if slug:
+        for nom, f in (("OpenAPI", titre_openapi), ("livemeta", titre_livemeta)):
+            try:
+                t = f(slug)
+                if t:
+                    return t
+            except Exception as e:
+                print(f"{nom} Radio France : {e}", flush=True)
     return titre_icy()
 
 

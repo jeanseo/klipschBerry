@@ -259,7 +259,8 @@ class Admin(BaseHTTPRequestHandler):
                    "client_id": auth.get("client_id") or connexion.get("client_id", ""), "redirect": rc.REDIRECT}
         return {"stations": lire_stations(), "annonces": lire_annonces(cfg), "triple": triple,
                 "arret_auto_min": cfg.get("arret_auto_min", 60),
-                "double": cfg.get("double", {}), "spotify": spotify, "generation": generation}
+                "double": cfg.get("double", {}), "spotify": spotify, "generation": generation,
+                "radiofrance": {"cle_fin": rc.lire_cle_rf()[-4:]}}
 
     def do_GET(self):
         chemin = urllib.parse.urlparse(self.path).path
@@ -352,6 +353,13 @@ class Admin(BaseHTTPRequestHandler):
                         raise ValueError("playlist invalide")
                     cfg["double"] = {"playlist_id": pid, "playlist_nom": str(donnees.get("playlist_nom", ""))[:200]}
                     ecrire(CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+                elif chemin == "/api/radiofrance":
+                    cle = str(donnees.get("cle", "")).strip().lower()
+                    if cle:
+                        if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", cle):
+                            raise ValueError("clé invalide (format 9aa93ff5-…-…-…-…)")
+                        rc.openapi("{ live(station: FIP) { song { start } } }", cle)   # verifie la cle
+                    rc.ecrire_cle_rf(cle)
                 elif chemin == "/api/veille":
                     minutes = int(donnees.get("minutes"))
                     if not 0 <= minutes <= 1440:
@@ -368,7 +376,7 @@ class Admin(BaseHTTPRequestHandler):
                         threading.Thread(target=generer_voix, daemon=True).start()
                 else:
                     return self.repondre(404, {"erreur": "introuvable"})
-        except (ValueError, TypeError, rc.ErreurSpotify) as e:
+        except (ValueError, TypeError, rc.ErreurSpotify, rc.ErreurRadioFrance) as e:
             return self.repondre(400, {"erreur": str(e)})
         self.repondre(200, self.etat())
 
@@ -529,7 +537,7 @@ pre{background:var(--champ);border:1px solid var(--bord);border-radius:7px;paddi
 <section>
   <div class="tete"><h2>Double appui : ajouter à une playlist</h2></div>
   <p class="aide">Deux appuis rapides ajoutent le titre en cours à une playlist Spotify : le morceau Spotify joué sur l'enceinte,
-    ou le titre diffusé par la radio quand il est connu (France Inter et les Fip sauf Pop et Hip-Hop ; titre du flux pour les autres).</p>
+    ou le titre diffusé par la radio quand il est connu (France Inter et les Fip par les API Radio France ; titre du flux pour les autres).</p>
   <div id="sp-deconnecte">
     <ol class="aide">
       <li>Sur <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">developer.spotify.com/dashboard</a>, créer une app
@@ -557,6 +565,13 @@ pre{background:var(--champ);border:1px solid var(--bord);border-radius:7px;paddi
     </div>
   </div>
   <div id="sp-actuelle" class="titre"></div>
+  <p class="aide" style="margin-top:16px">Clé <a href="https://developers.radiofrance.fr" target="_blank" rel="noopener">OpenAPI Radio France</a> (facultative) :
+    donne aussi le titre en cours de Fip Pop et Fip Hip-Hop. Sans clé, l'API publique livemeta est utilisée.</p>
+  <div class="ligne">
+    <label class="large">Clé OpenAPI<input id="rf-cle" autocomplete="off" spellcheck="false"></label>
+    <button id="rf-enr" class="prim">Enregistrer</button>
+  </div>
+  <div id="rf-etat" class="titre"></div>
 </section>
 
 <section>
@@ -721,12 +736,18 @@ async function chargerPlaylists(choisie) {
   } catch (err) { sel.innerHTML = "<option value=''>erreur</option>"; toast(err.message); }
 }
 
+function afficherRadioFrance(e) {
+  const fin = e.radiofrance.cle_fin;
+  $("#rf-cle").value = ""; $("#rf-cle").placeholder = fin ? `enregistrée (…${fin}) ; vide pour la supprimer` : "aucune";
+  $("#rf-etat").textContent = fin ? `Clé enregistrée : …${fin}` : "Pas de clé : Fip Pop et Fip Hip-Hop sans titre.";
+}
+
 function charger(e, avecTriple) {
   stations = e.stations; marquer(false); dessiner();
   if (avecTriple || !annoncesModifiees) { annonces = e.annonces; marquerAnnonces(false); dessinerAnnonces(); }
   afficherGeneration(e.generation);
   if (avecTriple) {
-    afficherSpotify(e);
+    afficherSpotify(e); afficherRadioFrance(e);
     $("#veille").value = e.arret_auto_min;
     $("#uri").value = e.triple.uri;
     const s = Number(e.triple.debut_s) || 0;
@@ -864,6 +885,12 @@ $("#sp-enr-playlist").onclick = async () => {
   const sel = $("#sp-playlist");
   if (!sel.value) { toast("Choisir une playlist"); return; }
   try { const e = await api("/api/double", {playlist_id: sel.value, playlist_nom: sel.selectedOptions[0].textContent}); afficherSpotify(e); toast("Playlist enregistrée"); }
+  catch (err) { toast(err.message); }
+};
+$("#rf-enr").onclick = async () => {
+  const cle = $("#rf-cle").value.trim();
+  if (!cle && !confirm("Supprimer la clé OpenAPI Radio France ?")) return;
+  try { afficherRadioFrance(await api("/api/radiofrance", {cle})); toast(cle ? "Clé vérifiée et enregistrée" : "Clé supprimée"); }
   catch (err) { toast(err.message); }
 };
 window.onbeforeunload = e => { if (modifie || annoncesModifiees) { e.preventDefault(); return ""; } };
