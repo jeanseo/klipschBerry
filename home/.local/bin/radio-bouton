@@ -10,8 +10,9 @@ Triple appui     : coupe radio/Spotify et lance le morceau Spotify de config.jso
 Maintien 1 s     : arret de la radio.
 Maintien 5 s     : extinction du Pi. Un appui sur le bouton (GPIO3) le rallume.
 
-Le Pi s'eteint aussi tout seul quand l'enceinte USB est absente (eteinte) depuis
-arret_auto_min minutes (config.json, 60 par defaut, 0 = jamais).
+Quand l'enceinte USB est absente (eteinte), la radio s'arrete au bout de 10 s et reprend
+si l'enceinte revient ; le Pi s'eteint apres arret_auto_min minutes (config.json,
+60 par defaut, 0 = jamais).
 
 La radio s'arrete aussi quand Spotify se met a jouer sur l'enceinte.
 Si le flux s'arrete tout seul (coupure reseau, flux en panne), il est relance.
@@ -434,34 +435,61 @@ def enceinte_presente():
             pass
     return False
 
+ABSENCE_ARRET = 10   # s sans enceinte avant de couper la radio (le selecteur de source coupe l'USB ~2 s)
+
+def attendre_sortie_usb(delai=30):
+    """Attend que PipeWire ait recree la sortie de l'enceinte, puis lui laisse finir son initialisation."""
+    for _ in range(delai):
+        if "alsa_output.usb-Actions" in subprocess.run(["pw-cli", "ls", "Node"], capture_output=True, text=True).stdout:
+            break
+        time.sleep(1)
+    time.sleep(4)
+
 def surveiller_enceinte():
-    """Eteint le Pi apres arret_auto_min minutes sans enceinte."""
+    """Enceinte absente (eteinte) : coupe la radio apres ABSENCE_ARRET s, la reprend si l'enceinte
+    revient, et eteint le Pi apres arret_auto_min minutes."""
     absente_depuis = None
+    a_reprendre = False   # la radio jouait quand l'enceinte a disparu
     while not eteint:
-        time.sleep(30)
+        time.sleep(2)
         if enceinte_presente():
-            if absente_depuis is not None:
-                print("enceinte de retour : arret automatique annule", flush=True)
+            if absente_depuis is None:
+                continue
             absente_depuis = None
+            print("enceinte de retour : arret automatique annule", flush=True)
+            if a_reprendre:
+                a_reprendre = False
+                attendre_sortie_usb()
+                with verrou:
+                    occupe = voulu or (minuterie and minuterie.is_alive()) or eteint
+                if not occupe and enceinte_presente():   # rien n'a ete lance entre-temps
+                    print("enceinte de retour : reprise de la radio", flush=True)
+                    lancer()
             continue
-        minutes = float(lire_config().get("arret_auto_min", 60) or 0)
         if absente_depuis is None:
             absente_depuis = time.monotonic()
+            minutes = float(lire_config().get("arret_auto_min", 60) or 0)
             if minutes:
                 print(f"enceinte absente : arret du Pi dans {minutes:g} min si elle ne revient pas", flush=True)
-        elif minutes and time.monotonic() - absente_depuis >= minutes * 60:
+            continue
+        absence = time.monotonic() - absente_depuis
+        if absence >= ABSENCE_ARRET:
+            with verrou:
+                if voulu or (minuterie and minuterie.is_alive()):
+                    if minuterie:
+                        minuterie.cancel()
+                    stopper()
+                    a_reprendre = True
+                    print(f"enceinte absente depuis {ABSENCE_ARRET} s : radio arretee", flush=True)
+        minutes = float(lire_config().get("arret_auto_min", 60) or 0)
+        if minutes and absence >= minutes * 60:
             print(f"enceinte absente depuis {minutes:g} min : extinction du Pi", flush=True)
             stopper()
             subprocess.run(["sudo", "-n", "/usr/bin/systemctl", "poweroff"])
             return
 
 def annoncer_pret():
-    for _ in range(90):   # l'enceinte peut mettre un moment a apparaitre au boot
-        r = subprocess.run(["pw-cli", "ls", "Node"], capture_output=True, text=True).stdout
-        if "alsa_output.usb-Actions" in r:
-            break
-        time.sleep(1)
-    time.sleep(4)   # laisse PipeWire et l'enceinte finir de s'initialiser
+    attendre_sortie_usb(90)   # l'enceinte peut mettre un moment a apparaitre au boot
     annoncer(annonce_systeme("pret"))
 
 

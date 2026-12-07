@@ -73,6 +73,7 @@ Les jetons sont dans `~/.local/share/radio-bouton/spotify-auth.json` sur le Pi (
 
 ## Économie d'énergie
 
+- **Radio coupée avec l'enceinte** : quand l'enceinte disparaît (éteinte) depuis 10 s, `radio-bouton` arrête la radio, pour ne plus télécharger le flux pour rien. Si l'enceinte revient avant l'arrêt automatique et que rien n'a été lancé entre-temps, la radio reprend sur la même station. Le délai de 10 s évite de couper la radio quand le sélecteur de source de l'enceinte interrompt l'USB (environ 2 s).
 - **Arrêt automatique** : `radio-bouton` éteint le Pi quand l'enceinte USB est absente (enceinte éteinte) depuis `arret_auto_min` minutes (`config.json`, 60 par défaut, 0 = jamais, réglable dans l'interface web). Un appui sur le bouton le rallume. Pendant l'arrêt, la Klipsch n'apparaît plus dans Spotify et l'interface web est inaccessible.
 - **Bluetooth et sortie jack désactivés** dans `/boot/firmware/config.txt` (fichier système, non géré par `deploy.sh`) ; le service `bluetooth` est désactivé :
 
