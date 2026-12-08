@@ -2,12 +2,14 @@
 
 - textes par defaut des annonces systeme et nom des fichiers de voix
 - titre en cours sur une radio (OpenAPI puis livemeta de Radio France, sinon titre ICY via MPD)
-- API web Spotify (OAuth PKCE) : recherche d'un titre, ajout a une playlist
+- API web Spotify (OAuth PKCE) : recherche d'un titre, ajout a une playlist,
+  lecture d'une playlist a partir d'un titre tire au hasard
 """
 import base64
 import hashlib
 import json
 import os
+import random
 import re
 import secrets
 import subprocess
@@ -186,7 +188,11 @@ def titre_radio(url_flux):
 # --- API web Spotify -----------------------------------------------------
 
 REDIRECT = "http://127.0.0.1:8888/callback"
-SCOPES = "playlist-read-private playlist-read-collaborative playlist-modify-public playlist-modify-private"
+SCOPES = ("playlist-read-private playlist-read-collaborative playlist-modify-public playlist-modify-private"
+          " user-modify-playback-state user-read-playback-state user-library-read")
+SCOPES_LECTURE = {"user-modify-playback-state", "user-read-playback-state"}   # triple appui en mode playlist
+LIKES = "likes"   # pseudo-playlist « Titres likés » (bibliotheque, /me/tracks)
+APPAREIL = "Klipsch"   # nom Spotify Connect de soloist (soloist.service)
 API = "https://api.spotify.com/v1"
 
 
@@ -231,7 +237,7 @@ def _jeton(donnees):
 def fin_connexion(client_id, code, verifier):
     r = _jeton({"grant_type": "authorization_code", "code": code, "redirect_uri": REDIRECT,
                 "client_id": client_id, "code_verifier": verifier})
-    auth = {"client_id": client_id, "refresh_token": r["refresh_token"],
+    auth = {"client_id": client_id, "refresh_token": r["refresh_token"], "scope": r.get("scope", ""),
             "access_token": r["access_token"], "expire": time.time() + r.get("expires_in", 3600) - 60}
     ecrire_auth(auth)
     moi = api("GET", "/me")
@@ -250,6 +256,8 @@ def jeton():
     auth.update(access_token=r["access_token"], expire=time.time() + r.get("expires_in", 3600) - 60)
     if r.get("refresh_token"):   # PKCE : le jeton de rafraichissement change a chaque fois
         auth["refresh_token"] = r["refresh_token"]
+    if r.get("scope"):
+        auth["scope"] = r["scope"]
     ecrire_auth(auth)
     return auth["access_token"]
 
@@ -267,6 +275,104 @@ def api(methode, chemin, params=None, corps=None):
         return lire_json_url(url, timeout=10, data=data, headers=entetes, method=methode)
     except urllib.error.HTTPError as e:
         raise ErreurSpotify(f"{methode} {chemin} : HTTP {e.code} {e.read().decode(errors='replace')[:200]}")
+    except ValueError:
+        if methode == "GET":
+            raise ErreurSpotify(f"GET {chemin} : réponse illisible")
+        return {}   # les commandes du lecteur repondent parfois sans JSON (shuffle : un identifiant brut)
+
+
+def peut_lire():
+    """La connexion Spotify autorise-t-elle a lancer la lecture (connexion faite apres l'ajout de ces droits) ?"""
+    return SCOPES_LECTURE <= set(lire_auth().get("scope", "").split())
+
+
+def peut_lire_likes():
+    return "user-library-read" in lire_auth().get("scope", "").split()
+
+
+def toutes_playlists():
+    """« Titres likes » puis toutes les playlists de la bibliotheque (creees ou suivies), avec leur nombre de titres
+    (None pour les titres likes quand la connexion Spotify n'a pas le droit de les lire)."""
+    likes = api("GET", "/me/tracks", {"limit": 1}).get("total", 0) if peut_lire_likes() else None
+    res, url = [{"id": LIKES, "nom": "Titres likés", "titres": likes}], "/me/playlists"
+    params = {"limit": 50}
+    while url and len(res) < 1000:
+        page = api("GET", url, params)
+        for p in page.get("items") or []:
+            if p:
+                total = (p.get("items") or p.get("tracks") or {}).get("total", 0)
+                res.append({"id": p["id"], "nom": p.get("name") or p["id"], "titres": total})
+        url, params = page.get("next"), None
+    return res
+
+
+def titre_au_hasard(playlist):
+    """(position, uri, description) d'un titre jouable tire au hasard dans la playlist."""
+    if playlist == LIKES:
+        if not peut_lire_likes():
+            raise ErreurSpotify("reconnecter Spotify dans l'interface web (droit de lire les titres likés manquant)")
+        chemin, params = "/me/tracks", {"market": "from_token"}
+    else:
+        champs = "total,items(is_local,item(uri,name,type,is_playable,artists(name)),track(uri,name,type,is_playable,artists(name)))"
+        chemin, params = f"/playlists/{playlist}/items", {"fields": champs, "market": "from_token"}
+    total = api("GET", chemin, {"limit": 1}).get("total", 0)
+    if not total:
+        raise ErreurSpotify("playlist vide")
+    for _ in range(8):   # on evite les fichiers locaux et les titres indisponibles
+        pos = random.randrange(total)
+        items = api("GET", chemin, {"limit": 1, "offset": pos, **params}).get("items") or []
+        it = items[0] if items else {}
+        t = it.get("item") or it.get("track") or {}
+        if t.get("uri", "").startswith("spotify:track:") and not it.get("is_local") and t.get("is_playable", True):
+            artiste = ", ".join(a.get("name", "") for a in t.get("artists") or [])
+            return pos, t["uri"], f"{artiste} - {t.get('name', '')}"
+    raise ErreurSpotify("aucun titre jouable trouvé dans la playlist")
+
+
+def titres_likes_hasard(n):
+    """Jusqu'a n URI de titres likes, tires au hasard (par pages de 50)."""
+    total = api("GET", "/me/tracks", {"limit": 1}).get("total", 0)
+    uris = []
+    for debut in random.sample(range(0, total, 50), min(3, (total + 49) // 50)):
+        for it in api("GET", "/me/tracks", {"limit": 50, "offset": debut}).get("items") or []:
+            u = (it.get("track") or {}).get("uri", "")
+            if u.startswith("spotify:track:"):
+                uris.append(u)
+    random.shuffle(uris)
+    return uris[:n]
+
+
+def appareil_klipsch():
+    for d in api("GET", "/me/player/devices").get("devices") or []:
+        if d.get("name") == APPAREIL and d.get("id"):
+            return d["id"]
+    raise ErreurSpotify(f"appareil {APPAREIL} introuvable dans Spotify")
+
+
+def jouer_playlist_hasard(playlist):
+    """Lance la playlist sur l'enceinte a partir d'un titre tire au hasard, puis en lecture aleatoire.
+    Renvoie la description du titre."""
+    if not peut_lire():
+        raise ErreurSpotify("reconnecter Spotify dans l'interface web (droits de lecture manquants)")
+    pos, uri, quoi = titre_au_hasard(playlist)
+    appareil = appareil_klipsch()
+    if playlist == LIKES:
+        # titres likes : contexte « collection » de l'utilisateur, en partant du titre tire
+        contexte = f"spotify:user:{lire_auth().get('utilisateur')}:collection"
+        try:
+            api("PUT", f"/me/player/play?device_id={appareil}", corps={"context_uri": contexte, "offset": {"uri": uri}})
+        except ErreurSpotify as e:
+            # secours : le titre tire suivi d'autres titres likes au hasard
+            print(f"contexte titres likés refusé ({e}) : liste de titres au hasard", flush=True)
+            api("PUT", f"/me/player/play?device_id={appareil}", corps={"uris": [uri] + titres_likes_hasard(49)})
+    else:
+        api("PUT", f"/me/player/play?device_id={appareil}",
+            corps={"context_uri": f"spotify:playlist:{playlist}", "offset": {"position": pos}})
+    try:
+        api("PUT", f"/me/player/shuffle?state=true&device_id={appareil}", corps={})
+    except Exception as e:   # la lecture est lancee : on ne la remet pas en cause
+        print(f"lecture aleatoire non activee : {e}", flush=True)
+    return quoi
 
 
 def mes_playlists():

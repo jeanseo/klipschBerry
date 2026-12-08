@@ -12,7 +12,7 @@ Raspberry Pi 3 B+ branché en USB sur une enceinte Klipsch, qui sert à la fois 
 |---|---|---|
 | appui court | station suivante, annoncée par la voix (la radio démarre 1,5 s après le dernier appui) ; si la radio est arrêtée, reprise de la dernière station | démarre le Pi, puis « Radio prête » |
 | double appui rapide | ajoute le titre en cours à la playlist Spotify choisie dans l'interface web (voir plus bas) ; une annonce confirme : ajouté, déjà présent ou titre non trouvé | |
-| triple appui rapide | coupe la radio ou Spotify et lance le morceau Spotify choisi dans l'interface web, à partir de la seconde de départ réglée | |
+| triple appui rapide | coupe la radio ou Spotify et lance, au choix dans l'interface web : un morceau Spotify précis à partir de la seconde de départ réglée, ou une playlist à partir d'un titre tiré au hasard, puis en lecture aléatoire | |
 | maintien 1 s | « Radio arrêtée » | |
 | maintien 5 s | « Extinction », puis arrêt propre du Pi | |
 
@@ -45,7 +45,7 @@ Le GPIO3 est la seule broche qui peut rallumer un Pi 3 arrêté. L'I2C doit donc
 - connecter l'API Spotify et choisir la playlist du double appui, saisir la clé OpenAPI Radio France ;
 - délai de l'**arrêt automatique** quand l'enceinte est éteinte ;
 - onglet **Journal** : messages des services (`radio-bouton`, `radio-admin`, `soloist`, `mpd`, `soloist-update`) depuis le démarrage du Pi, avec leur état, un filtre et l'actualisation automatique ;
-- choisir le morceau du triple appui (lien `open.spotify.com`, URI `spotify:…` ou identifiant ; morceau, album ou playlist) et la seconde de départ.
+- choisir ce que lance le triple appui : un morceau précis (lien `open.spotify.com`, URI `spotify:…` ou identifiant ; morceau, album ou playlist) et la seconde de départ, ou une playlist de la bibliothèque Spotify (créée ou suivie, ou les « Titres likés »), lue à partir d'un titre tiré au hasard.
 
 `radio-bouton` relit `stations.tsv` et `config.json` à chaque appui : rien à redémarrer. Toutes les annonces sont nommées d'après le texte lu (`st-<sha1>.wav`), donc réordonner ne demande pas de régénérer. L'interface n'a pas de mot de passe : ne pas l'exposer hors du réseau local.
 
@@ -68,6 +68,8 @@ L'ajout passe par l'API web Spotify, qui demande une app développeur (gratuite,
 1. sur [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard), créer une app, API « Web API », adresse de redirection `http://127.0.0.1:8888/callback` ;
 2. dans l'interface web, coller le Client ID, cliquer sur « Se connecter à Spotify », autoriser, puis coller l'adresse de la page d'erreur (127.0.0.1) qui s'affiche ensuite ;
 3. choisir la playlist (seules les playlists dont on est propriétaire ou collaboratives sont proposées).
+
+Le mode playlist du triple appui lance la lecture par cette même API, sur l'appareil « Klipsch » (droits `user-modify-playback-state` et `user-read-playback-state`, plus `user-library-read` pour les titres likés : une connexion faite avant le 8 décembre 2026 doit être refaite ; sinon la playlist est lue depuis son premier titre).
 
 Les jetons sont dans `~/.local/share/radio-bouton/spotify-auth.json` sur le Pi (hors dépôt), la clé OpenAPI Radio France dans `~/.local/share/radio-bouton/radiofrance-cle`.
 
@@ -114,7 +116,7 @@ Les fichiers sont rangés au même endroit que sur le Pi : `home/` correspond à
 | `home/.local/share/radio-bouton/stations.tsv` | les stations, dans l'ordre du cycle : `nom<TAB>url[<TAB>prononciation[<TAB>volume[<TAB>actif]]]` ; la prononciation est le texte lu par la voix à la place du nom (ex. « Fip Grouve »), le volume est en % du maximum (60 par défaut, à peu près l'ancien niveau), `actif` vaut `0` pour une station désactivée (vide = active) |
 | `home/.config/mpd/mpd.conf` | MPD en service utilisateur, sortie PipeWire, port 6600, volume logiciel (volume par station) |
 | `home/.config/wireplumber/wireplumber.conf.d/90-klipsch-mpd.conf` | le flux de MPD sort toujours à 100 % dans PipeWire, sans reprendre le volume mémorisé pour les flux « musique » (partagé avec Spotify) ; après modification, redémarrer `wireplumber` puis `mpd` (MPD garde en mémoire le dernier volume imposé) |
-| `home/.local/share/radio-bouton/config.json` | morceau Spotify du triple appui (`triple` : `uri`, `debut_s`), textes des annonces système (`annonces`), playlist du double appui (`double`), délai de l'arrêt automatique (`arret_auto_min`) |
+| `home/.local/share/radio-bouton/config.json` | triple appui (`triple` : `mode` = `titre` ou `playlist` ; `uri`, `debut_s` ; `playlist_id`, `playlist_nom`), textes des annonces système (`annonces`), playlist du double appui (`double`), délai de l'arrêt automatique (`arret_auto_min`) |
 | `home/.config/systemd/user/*.service` | services utilisateur : `radio-bouton`, `radio-admin`, `soloist`, `soloist-update` |
 | `etc/udev/rules.d/90-klipsch.rules` | crée l'unité `dev-klipsch.device` quand l'enceinte USB apparaît, et lance `soloist` |
 | `deploy.sh` | envoie le dépôt sur le Pi et redémarre `mpd` et `radio-bouton` |

@@ -5,8 +5,9 @@ Appui court      : station suivante (ou reprise de la derniere si la radio est a
                    Met d'abord Spotify en pause si Klipsch est l'appareil Spotify actif.
 Double appui     : ajoute le titre en cours (Spotify, ou radio si le titre est connu)
                    a la playlist Spotify choisie dans radio-admin.
-Triple appui     : coupe radio/Spotify et lance le morceau Spotify de config.json
-                   (choisi dans radio-admin ; rien si aucun morceau n'est choisi).
+Triple appui     : coupe radio/Spotify et lance, selon config.json, le morceau Spotify choisi
+                   ou une playlist a partir d'un titre tire au hasard
+                   (choisis dans radio-admin ; rien si rien n'est choisi).
 Maintien 1 s     : arret de la radio.
 Maintien 5 s     : extinction du Pi. Un appui sur le bouton (GPIO3) le rallume.
 
@@ -281,6 +282,24 @@ def jouer_spotify(uri, debut_ms=0):
     except Exception as e:
         print(f"lecture Spotify impossible : {e}", flush=True)
 
+def jouer_playlist_hasard(playlist):
+    """Triple appui, mode playlist : un titre au hasard, puis la playlist en lecture aleatoire.
+    En secours (Spotify a reconnecter...), la playlist depuis son debut via soloist."""
+    try:
+        subprocess.run([SOLOIST, "ctl", "activate"], capture_output=True, timeout=10)
+        print(f"Spotify : playlist {playlist} a partir de {rc.jouer_playlist_hasard(playlist)}", flush=True)
+        return
+    except Exception as e:
+        if playlist == rc.LIKES:
+            # pas de secours par soloist : il lirait les titres likes du compte connecte a l'enceinte,
+            # qui n'est pas forcement celui de l'interface web
+            print(f"titres likés impossibles : {e}", flush=True)
+            annoncer(annonce_systeme("ajout_echec"))
+            return
+        print(f"titre au hasard impossible ({e}) : playlist lue depuis le debut", flush=True)
+    jouer_spotify(f"spotify:playlist:{playlist}")
+    subprocess.run([SOLOIST, "ctl", "shuffle", "on"], capture_output=True, timeout=10)
+
 def triple():
     with verrou:
         if minuterie:
@@ -289,6 +308,12 @@ def triple():
             voix.terminate()
         stopper()
     t = config_triple()
+    if t.get("mode") == "playlist":
+        if not t.get("playlist_id"):
+            print("triple appui : aucune playlist choisie (interface web)", flush=True)
+            return
+        threading.Thread(target=jouer_playlist_hasard, args=(t["playlist_id"],), daemon=True).start()
+        return
     if not t.get("uri"):
         print("triple appui : aucun morceau choisi (interface web)", flush=True)
         return

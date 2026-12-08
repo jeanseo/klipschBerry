@@ -262,10 +262,11 @@ class Admin(BaseHTTPRequestHandler):
 
     def etat(self):
         cfg = lire_config()
-        triple = {"uri": "", "debut_s": 0, **cfg.get("triple", {})}
+        triple = {"mode": "titre", "uri": "", "debut_s": 0, "playlist_id": "", "playlist_nom": "", **cfg.get("triple", {})}
         auth = rc.lire_auth()
         spotify = {"connecte": bool(auth.get("refresh_token")), "nom": auth.get("nom", ""),
-                   "client_id": auth.get("client_id") or connexion.get("client_id", ""), "redirect": rc.REDIRECT}
+                   "client_id": auth.get("client_id") or connexion.get("client_id", ""), "redirect": rc.REDIRECT,
+                   "lecture": rc.peut_lire(), "likes": rc.peut_lire_likes()}
         return {"stations": lire_stations(), "annonces": lire_annonces(cfg), "triple": triple,
                 "arret_auto_min": cfg.get("arret_auto_min", 60),
                 "double": cfg.get("double", {}), "spotify": spotify, "generation": generation,
@@ -296,9 +297,10 @@ class Admin(BaseHTTPRequestHandler):
             except ValueError as e:
                 return self.repondre(400, {"erreur": str(e)})
             return self.repondre(200, {"uri": uri, "titre": titre_spotify(uri)})
-        if chemin == "/api/spotify/playlists":
+        if chemin in ("/api/spotify/playlists", "/api/spotify/toutes-playlists"):
             try:
-                return self.repondre(200, {"playlists": rc.mes_playlists()})
+                liste = rc.mes_playlists() if chemin.endswith("/playlists") else rc.toutes_playlists()
+                return self.repondre(200, {"playlists": liste})
             except rc.ErreurSpotify as e:
                 return self.repondre(400, {"erreur": str(e)})
         m = re.fullmatch(r"/voix/(st-[0-9a-f]{12}\.wav)", chemin)
@@ -315,12 +317,20 @@ class Admin(BaseHTTPRequestHandler):
                 if chemin == "/api/stations":
                     ecrire_stations(donnees.get("stations", []))
                 elif chemin == "/api/triple":
-                    uri = normaliser_spotify(str(donnees.get("uri", "")))
-                    debut = float(donnees.get("debut_s") or 0)
-                    if not 0 <= debut < 3600:
-                        raise ValueError("seconde de depart invalide")
                     cfg = lire_config()
-                    cfg["triple"] = {"uri": uri, "debut_s": int(debut) if debut == int(debut) else round(debut, 1)}
+                    t = {"mode": "titre", "uri": "", "debut_s": 0, **cfg.get("triple", {})}   # garde les reglages de l'autre mode
+                    if donnees.get("mode") == "playlist":
+                        pid = str(donnees.get("playlist_id", "")).strip()
+                        if pid != rc.LIKES and not re.fullmatch(r"[A-Za-z0-9]{22}", pid):
+                            raise ValueError("choisir une playlist")
+                        t.update(mode="playlist", playlist_id=pid, playlist_nom=str(donnees.get("playlist_nom", ""))[:200])
+                    else:
+                        uri = normaliser_spotify(str(donnees.get("uri", "")))
+                        debut = float(donnees.get("debut_s") or 0)
+                        if not 0 <= debut < 3600:
+                            raise ValueError("seconde de depart invalide")
+                        t.update(mode="titre", uri=uri, debut_s=int(debut) if debut == int(debut) else round(debut, 1))
+                    cfg["triple"] = t
                     ecrire(CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
                 elif chemin == "/api/annonces":
                     annonces = {}
@@ -587,14 +597,28 @@ pre{background:var(--champ);border:1px solid var(--bord);border-radius:7px;paddi
 
 <section>
   <div class="tete"><h2>Triple appui</h2></div>
-  <div class="ligne">
-    <label class="large">Lien ou identifiant Spotify (morceau, album, playlist)
-      <input id="uri" placeholder="https://open.spotify.com/track/…"></label>
-    <label style="width:110px">Départ (m:ss)
-      <input id="debut" placeholder="0:00"></label>
-    <button id="triple" class="prim">Enregistrer</button>
+  <div class="ligne" style="gap:18px;margin-bottom:12px">
+    <label class="coche"><input type="radio" name="tr-mode" value="titre">Un morceau précis</label>
+    <label class="coche"><input type="radio" name="tr-mode" value="playlist">Une playlist, à partir d'un titre au hasard</label>
   </div>
-  <div id="titre" class="titre"></div>
+  <div id="tr-titre">
+    <div class="ligne">
+      <label class="large">Lien ou identifiant Spotify (morceau, album, playlist)
+        <input id="uri" placeholder="https://open.spotify.com/track/…"></label>
+      <label style="width:110px">Départ (m:ss)
+        <input id="debut" placeholder="0:00"></label>
+    </div>
+    <div id="titre" class="titre"></div>
+  </div>
+  <div id="tr-playlist" hidden>
+    <p class="aide">Le triple appui lance la playlist sur un titre tiré au hasard, puis continue en lecture aléatoire.</p>
+    <div class="ligne">
+      <label class="large">Playlist (créée ou suivie)<select id="tr-liste"><option value="">—</option></select></label>
+    </div>
+    <div id="tr-alerte" class="alertes" hidden></div>
+  </div>
+  <div class="ligne" style="margin-top:12px"><button id="triple" class="prim">Enregistrer</button></div>
+  <div id="tr-actuel" class="titre"></div>
 </section>
 
 <section>
@@ -748,6 +772,10 @@ function afficherSpotify(e) {
   $("#sp-nom").textContent = sp.connecte ? `Connecté à Spotify : ${sp.nom}` : "";
   $("#sp-actuelle").textContent = d.playlist_id ? `Playlist actuelle : ${d.playlist_nom || d.playlist_id}` : "Aucune playlist choisie.";
   if (sp.connecte) chargerPlaylists(d.playlist_id);
+  if (tripleEtat) {   // connexion ou deconnexion : avertissement et liste du triple appui a jour
+    tripleEtat.spotify = sp; playlistsChargees = false;
+    montrerModeTriple(sp);
+  }
 }
 async function chargerPlaylists(choisie) {
   const sel = $("#sp-playlist");
@@ -771,10 +799,7 @@ function charger(e, avecTriple) {
   if (avecTriple) {
     afficherSpotify(e); afficherRadioFrance(e);
     $("#veille").value = e.arret_auto_min;
-    $("#uri").value = e.triple.uri;
-    const s = Number(e.triple.debut_s) || 0;
-    $("#debut").value = Math.floor(s / 60) + ":" + String(Math.round(s % 60)).padStart(2, "0");
-    titre();
+    afficherTriple(e);
   }
 }
 
@@ -784,6 +809,48 @@ async function suivreGeneration() {
   if (!annoncesModifiees) { annonces = e.annonces; dessinerAnnonces(); }
   afficherGeneration(e.generation);
   if (e.generation.en_cours) setTimeout(suivreGeneration, 1500);
+}
+
+function modeTriple() { return (document.querySelector("[name=tr-mode]:checked") || {}).value || "titre"; }
+function montrerModeTriple(sp) {
+  const pl = modeTriple() === "playlist";
+  $("#tr-titre").hidden = pl; $("#tr-playlist").hidden = !pl;
+  if (pl && !playlistsChargees) chargerToutesPlaylists();
+  const a = $("#tr-alerte");
+  a.hidden = !(pl && sp);
+  a.innerHTML = !sp ? "" : !sp.connecte ? "<div>Connecter Spotify (section Double appui) pour choisir une playlist.</div>"
+    : !sp.lecture ? "<div>Spotify a besoin d'un nouveau droit (lancer la lecture) : dans la section Double appui, cliquer sur « Déconnecter », puis se reconnecter. Sans cela, la playlist sera lue depuis son premier titre.</div>"
+    : !sp.likes && $("#tr-liste").value === "likes" ? "<div>Pour les titres likés, Spotify a besoin d'un nouveau droit : dans la section Double appui, cliquer sur « Déconnecter », puis se reconnecter.</div>" : "";
+  a.hidden = !a.innerHTML || !pl;
+}
+let playlistsChargees = false, tripleEtat = null;
+async function chargerToutesPlaylists() {
+  const sel = $("#tr-liste");
+  sel.innerHTML = "<option value=''>Chargement…</option>";
+  try {
+    const r = await api("/api/spotify/toutes-playlists");
+    playlistsChargees = true;
+    const choisie = tripleEtat && tripleEtat.triple.playlist_id;
+    let opts = r.playlists.map(p => `<option value="${esc(p.id)}">${esc(p.nom)} (${p.titres ?? "reconnecter Spotify"})</option>`);
+    if (choisie && !r.playlists.some(p => p.id === choisie))   // playlist retiree de la bibliotheque
+      opts.unshift(`<option value="${esc(choisie)}">${esc(tripleEtat.triple.playlist_nom || choisie)}</option>`);
+    sel.innerHTML = '<option value="">— choisir —</option>' + opts.join("");
+    if (choisie) sel.value = choisie;
+  } catch (err) { sel.innerHTML = "<option value=''>erreur</option>"; toast(err.message); }
+}
+function afficherTriple(e) {
+  tripleEtat = e;
+  const t = e.triple;
+  document.querySelectorAll("[name=tr-mode]").forEach(r => { r.checked = r.value === (t.mode || "titre"); });
+  $("#uri").value = t.uri || "";
+  const s = Number(t.debut_s) || 0;
+  $("#debut").value = Math.floor(s / 60) + ":" + String(Math.round(s % 60)).padStart(2, "0");
+  if (playlistsChargees && t.playlist_id) $("#tr-liste").value = t.playlist_id;
+  $("#tr-actuel").textContent = t.mode === "playlist"
+    ? (t.playlist_id ? `Actuellement : playlist « ${t.playlist_nom || t.playlist_id} », titre au hasard` : "Aucune playlist choisie.")
+    : (t.uri ? "Actuellement : morceau précis" : "Aucun morceau choisi.");
+  montrerModeTriple(e.spotify);
+  titre();
 }
 
 async function titre() {
@@ -822,9 +889,17 @@ $("#generer").onclick = async () => {
   try { afficherGeneration((await api("/api/voix", {})).generation); suivreGeneration(); } catch (err) { toast(err.message); }
 };
 $("#triple").onclick = async () => {
-  try { const e = await api("/api/triple", {uri: $("#uri").value, debut_s: secondes($("#debut").value)}); $("#uri").value = e.triple.uri; titre(); toast("Triple appui enregistré"); }
+  try {
+    const sel = $("#tr-liste");
+    const corps = modeTriple() === "playlist"
+      ? {mode: "playlist", playlist_id: sel.value, playlist_nom: sel.value ? sel.selectedOptions[0].textContent.replace(/ \([^)]*\)$/, "") : ""}
+      : {mode: "titre", uri: $("#uri").value, debut_s: secondes($("#debut").value)};
+    afficherTriple(await api("/api/triple", corps)); toast("Triple appui enregistré");
+  }
   catch (err) { toast(err.message); }
 };
+document.querySelectorAll("[name=tr-mode]").forEach(r => r.onchange = () => montrerModeTriple(tripleEtat && tripleEtat.spotify));
+$("#tr-liste").onchange = () => montrerModeTriple(tripleEtat && tripleEtat.spotify);
 $("#uri").onchange = titre;
 $("#enr-veille").onclick = async () => {
   try { const e = await api("/api/veille", {minutes: Number($("#veille").value)}); $("#veille").value = e.arret_auto_min;
