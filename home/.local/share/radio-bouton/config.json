@@ -1,7 +1,10 @@
 {
   "triple": {
-    "uri": "spotify:track:249mprlF9YymTRuj65bRL5",
-    "debut_s": 38
+    "mode": "playlist",
+    "uri": "spotify:track:3RZEVuGL9uvaR4MaqVHR9C",
+    "debut_s": 0,
+    "playlist_id": "likes",
+    "playlist_nom": "Titres likés"
   },
   "annonces": {
     "arret": "Radio arrêtée",
