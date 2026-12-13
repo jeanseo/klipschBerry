@@ -130,21 +130,30 @@ def _slug(url_flux):
     return m.group(1) if m else None
 
 
-def titre_openapi(slug):
-    """(artiste, titre) d'apres la grille des 20 dernieres minutes, en tenant compte du retard du flux."""
+def infos_openapi(slug):
+    """{artiste, titre, album} du titre en cours d'apres la grille des 20 dernieres minutes,
+    en tenant compte du retard du flux. L'artiste peut etre vide."""
     station = RF_OPENAPI.get(slug)
     if station is None or not lire_cle_rf():
         return None
     maintenant = int(time.time()) - LATENCE_FLUX
     d = openapi(f"{{ grid(start: {maintenant - 1200}, end: {maintenant + 60}, station: {station}, includeTracks: true)"
-                " { ... on TrackStep { start end track { title mainArtists } } } }")
+                " { ... on TrackStep { start end track { title mainArtists performers authors albumTitle } } } }")
     for s in reversed([s for s in d.get("grid") or [] if s.get("track")]):
         if s["start"] <= maintenant <= s["end"] + 5:
-            artistes = ", ".join(s["track"].get("mainArtists") or [])
-            if s["track"].get("title") and artistes:
-                return artistes, s["track"]["title"]
-            return None
+            t = s["track"]
+            if not t.get("title"):
+                return None
+            # mainArtists est parfois vide (Fip Pop) : l'interprete est alors dans performers
+            artistes = t.get("mainArtists") or t.get("performers") or t.get("authors") or []
+            return {"artiste": ", ".join(artistes), "titre": t["title"], "album": t.get("albumTitle") or ""}
     return None
+
+
+def titre_openapi(slug):
+    """(artiste, titre) pour la recherche Spotify ; None sans artiste."""
+    t = infos_openapi(slug)
+    return (t["artiste"], t["titre"]) if t and t["artiste"] else None
 
 
 def titre_livemeta(slug):

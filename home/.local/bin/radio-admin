@@ -279,7 +279,7 @@ def infos_livemeta(slug):
             st = d["steps"][k]
             if st["start"] <= maintenant <= st["end"] + 5 and st.get("title"):
                 return {"artiste": st.get("authors") or st.get("performers") or "", "titre": st["title"],
-                        "visuel": st.get("visual") or ""}
+                        "visuel": st.get("visual") or "", "album": st.get("titreAlbum") or ""}
     return None
 
 
@@ -298,8 +298,9 @@ def titre_radio_affiche(url):
             t = None
         if not t:
             try:
-                a = rc.titre_openapi(slug)
-                t = a and {"artiste": a[0], "titre": a[1], "visuel": ""}
+                t = rc.infos_openapi(slug)
+                if t:
+                    t["visuel"] = ""
             except Exception:
                 t = None
     if not t:
@@ -317,7 +318,8 @@ def lecture_radio():
     st = next((s for s in lire_stations() if s["url"] == url), {})
     t = titre_radio_affiche(url) or {}
     return {"source": "radio", "etat": "lecture", "station": st.get("nom") or "Radio", "logo": st.get("logo", ""),
-            "artiste": t.get("artiste", ""), "titre": t.get("titre", ""), "visuel": t.get("visuel", "")}
+            "artiste": t.get("artiste", ""), "titre": t.get("titre", ""), "visuel": t.get("visuel", ""),
+            "album": t.get("album", "")}
 
 
 def etat_bouton():
