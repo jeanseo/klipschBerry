@@ -6,6 +6,7 @@
   lecture d'une playlist a partir d'un titre tire au hasard
 """
 import base64
+import fcntl
 import hashlib
 import json
 import os
@@ -23,6 +24,7 @@ from pathlib import Path
 BASE = Path.home() / ".local/share/radio-bouton"
 CONFIG = BASE / "config.json"
 AUTH = BASE / "spotify-auth.json"   # jetons Spotify : secret, hors depot
+VERROU_AUTH = BASE / "spotify-auth.lock"   # un seul processus rafraichit le jeton a la fois
 CLE_RF = BASE / "radiofrance-cle"   # cle OpenAPI Radio France : secret, hors depot
 
 ANNONCES_DEFAUT = {
@@ -208,10 +210,16 @@ def lire_auth():
 
 
 def ecrire_auth(auth):
-    tmp = AUTH.with_suffix(".tmp")
-    tmp.write_text(json.dumps(auth, indent=2))
-    os.chmod(tmp, 0o600)
-    tmp.replace(AUTH)
+    # .tmp propre a chaque processus : radio-bouton, radio-admin et radio-voix
+    # peuvent ecrire en meme temps (au demarrage du Pi notamment)
+    BASE.mkdir(parents=True, exist_ok=True)
+    tmp = AUTH.with_name(f"{AUTH.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(auth, indent=2))
+        os.chmod(tmp, 0o600)
+        tmp.replace(AUTH)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def debut_connexion(client_id):
@@ -247,6 +255,19 @@ def fin_connexion(client_id, code, verifier):
 
 
 def jeton():
+    auth = lire_auth()
+    if not auth.get("refresh_token"):
+        raise ErreurSpotify("Spotify n'est pas connecté (interface web)")
+    if auth.get("expire", 0) > time.time():
+        return auth["access_token"]
+    BASE.mkdir(parents=True, exist_ok=True)
+    with open(VERROU_AUTH, "w") as verrou:
+        fcntl.flock(verrou, fcntl.LOCK_EX)
+        return _rafraichir()
+
+
+def _rafraichir():
+    """Appele sous VERROU_AUTH : relit le fichier, un autre processus a pu rafraichir entre-temps."""
     auth = lire_auth()
     if not auth.get("refresh_token"):
         raise ErreurSpotify("Spotify n'est pas connecté (interface web)")
