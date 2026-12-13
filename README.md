@@ -44,7 +44,7 @@ Le GPIO3 est la seule broche qui peut rallumer un Pi 3 arrêté. L'I2C doit donc
 - générer les annonces vocales manquantes et les écouter ;
 - connecter l'API Spotify et choisir la playlist du double appui, saisir la clé OpenAPI Radio France ;
 - délai de l'**arrêt automatique** quand l'enceinte est éteinte ;
-- onglet **Lecture** (page d'accueil) : titre, artiste et source en cours, actualisés toutes les 5 s ; pour Spotify (si l'enceinte est l'appareil actif), pochette, album, playlist et avancement ; pour la radio, nom de la station, titre diffusé et pochette si Radio France la fournit, sinon le logo de la station (livemeta de Radio France, puis OpenAPI, puis API Nova, puis titre ICY, gardé 20 s en cache pour ménager le quota OpenAPI) ; en dessous, choix de la source : Spotify (reprise de la lecture sur l'enceinte) ou une des stations actives, et bouton « Arrêter ». La commande passe par `radio-bouton` (socket `~/.local/share/radio-bouton/commande.sock`) : un appui court continue ensuite à partir de la station choisie ;
+- onglet **Lecture** (page d'accueil) : titre, artiste et source en cours, actualisés toutes les 5 s ; pour Spotify (si l'enceinte est l'appareil actif), pochette, album, playlist et avancement ; pour la radio, nom de la station, titre diffusé et pochette si Radio France la fournit, sinon le logo de la station (livemeta de Radio France, puis OpenAPI, puis API Nova, puis titre ICY, gardé 20 s en cache pour ménager le quota OpenAPI) ; bouton **J'aime** : pour Spotify, ajoute le morceau aux « Titres likés » (ou l'en retire, le cœur plein indique un titre déjà liké) ; pour la radio, ajoute le titre diffusé à la playlist du double appui (même recherche sur Spotify, en vérifiant l'artiste ; le bouton indique « Ajouté à » ou « Déjà dans ») ; en dessous, choix de la source : Spotify (reprise de la lecture sur l'enceinte) ou une des stations actives, et bouton « Arrêter ». La commande passe par `radio-bouton` (socket `~/.local/share/radio-bouton/commande.sock`) : un appui court continue ensuite à partir de la station choisie ;
 - onglet **Journal** : messages des services (`radio-bouton`, `radio-admin`, `soloist`, `mpd`, `soloist-update`) depuis le démarrage du Pi, avec leur état, un filtre et l'actualisation automatique ;
 - choisir ce que lance le triple appui : un morceau précis (lien `open.spotify.com`, URI `spotify:…` ou identifiant ; morceau, album ou playlist) et la seconde de départ, ou une playlist de la bibliothèque Spotify (créée ou suivie, ou les « Titres likés »), lue à partir d'un titre tiré au hasard.
 
@@ -72,6 +72,8 @@ L'ajout passe par l'API web Spotify, qui demande une app développeur (gratuite,
 3. choisir la playlist (seules les playlists dont on est propriétaire ou collaboratives sont proposées).
 
 Le mode playlist du triple appui lance la lecture par cette même API, sur l'appareil « Klipsch » (droits `user-modify-playback-state` et `user-read-playback-state`, plus `user-library-read` pour les titres likés : une connexion faite avant le 8 décembre 2026 doit être refaite ; sinon la playlist est lue depuis son premier titre).
+
+Le bouton « J'aime » de l'onglet Lecture demande en plus le droit `user-library-modify` : une connexion faite avant le 13 décembre 2026 doit être refaite (Déconnecter, puis se reconnecter), l'interface le rappelle dans la section Double appui.
 
 Les jetons sont dans `~/.local/share/radio-bouton/spotify-auth.json` sur le Pi (hors dépôt), la clé OpenAPI Radio France dans `~/.local/share/radio-bouton/radiofrance-cle`.
 

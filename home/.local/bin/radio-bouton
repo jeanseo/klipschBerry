@@ -194,17 +194,6 @@ def spotify_actif():
     st = subprocess.run([SOLOIST, "ctl", "status"], capture_output=True, text=True, timeout=5).stdout
     return "active device: yes" in st
 
-def uri_dans(objet):
-    """Premiere URI spotify:track: trouvee dans la reponse de soloist."""
-    if isinstance(objet, str):
-        return objet if objet.startswith("spotify:track:") else None
-    valeurs = objet.values() if isinstance(objet, dict) else objet if isinstance(objet, list) else []
-    for v in valeurs:
-        u = uri_dans(v)
-        if u:
-            return u
-    return None
-
 def pause_spotify():
     """Met Spotify en pause, seulement si Klipsch est l'appareil Spotify actif
     (sinon on mettrait en pause la musique du telephone ou d'un autre appareil)."""
@@ -332,7 +321,7 @@ def titre_en_cours():
         if spotify_actif():
             now = soloist_now()
             if now.get("status") == "playing":
-                uri = uri_dans(now)
+                uri = rc.uri_dans(now)
                 return (uri, f"Spotify {uri}") if uri else (None, "Spotify : pas d'URI de titre")
     except Exception as e:
         print(f"soloist : {e}", flush=True)

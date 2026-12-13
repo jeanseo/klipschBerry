@@ -7,7 +7,8 @@
 - connexion a l'API Spotify (PKCE) et playlist du double appui
 - etat de Spotify Soloist (expiration du build, derniere mise a jour), alerte si besoin
 - onglet Lecture : titre, artiste et source en cours (Spotify via soloist, ou station de radio),
-  choix de la source (commande envoyee a radio-bouton par le socket commande.sock)
+  choix de la source (commande envoyee a radio-bouton par le socket commande.sock),
+  bouton « j'aime » : titres likes pour Spotify, playlist du double appui pour la radio
 - onglet Journal : messages des services depuis le demarrage du Pi (journal systeme,
   lisible grace au groupe adm)
 
@@ -237,6 +238,8 @@ SOLOIST = "/usr/local/bin/soloist"
 SOCKET_BOUTON = BASE / "commande.sock"   # commandes vers radio-bouton
 cache_radio = {}   # url du flux -> (expiration, (artiste, titre) ou None)
 CACHE_RADIO_S = 20   # menage le quota OpenAPI Radio France (1000 requetes par jour)
+etat_like = {"uri": None, "like": None, "expire": 0}   # titre Spotify en cours : deja like ?
+CACHE_LIKE_S = 60   # un like fait depuis le telephone apparait au plus tard au bout d'une minute
 
 
 def _nom(entite):
@@ -260,11 +263,23 @@ def lecture_spotify():
     if joue and pos.get("timestamp_ms"):   # position a l'instant present
         position += (time.time() * 1000 - pos["timestamp_ms"]) * (pos.get("speed") or 1)
     duree = (dec.get("playback") or {}).get("duration_ms") or 0
-    return {"source": "spotify", "etat": "lecture" if joue else "pause",
+    return {"source": "spotify", "etat": "lecture" if joue else "pause", "uri": rc.uri_dans(item) or rc.uri_dans(now),
             "titre": _nom(item), "artiste": ", ".join(filter(None, (_nom(c.get("entity")) for c in dec.get("creators") or []))),
             "album": _nom((dec.get("parent") or {}).get("entity")), "contexte": _nom(now.get("context")),
             "pochette": pochettes.get("default") or pochettes.get("large") or next(iter(pochettes.values()), ""),
             "position_ms": int(min(position, duree) if duree else position), "duree_ms": duree}
+
+
+def like_spotify(uri):
+    """Le titre est-il dans les titres likes ? None si on ne peut pas le savoir."""
+    if etat_like["uri"] == uri and etat_like["expire"] > time.time():
+        return etat_like["like"]
+    try:
+        like = rc.est_like(uri) if rc.peut_lire_likes() else None
+    except rc.ErreurSpotify:
+        like = None
+    etat_like.update(uri=uri, like=like, expire=time.time() + CACHE_LIKE_S)
+    return like
 
 
 def infos_livemeta(slug):
@@ -366,6 +381,12 @@ def lecture_en_cours():
         if not e and bouton.get("voulu"):   # flux coupe, en cours de relance
             e = radio_en_attente(bouton.get("station"))
     e = e or sp or {"source": None, "etat": "arret"}
+    connecte = bool(rc.lire_auth().get("refresh_token"))
+    if e.get("source") == "spotify" and e.get("uri") and connecte:
+        e["like"] = like_spotify(e["uri"])
+    double = lire_config().get("double") or {}
+    e["ajout"] = {"connecte": connecte, "liker": rc.peut_liker(),
+                  "playlist": (double.get("playlist_nom") or "playlist") if double.get("playlist_id") else ""}
     toutes = lire_stations()
     e["stations"] = [{"nom": s["nom"], "logo": s["logo"]} for s in ([s for s in toutes if s["actif"]] or toutes)]   # comme radio-bouton
     return e
@@ -396,6 +417,43 @@ def choisir_source(donnees):
         commande_bouton(source)
     else:
         raise ValueError("source inconnue")
+
+
+def aimer(donnees):
+    """Bouton « j'aime » de l'onglet Lecture : Spotify -> titres likes (ou retrait),
+    radio -> titre en cours ajoute a la playlist du double appui (comme le bouton)."""
+    source = donnees.get("source")
+    if source == "spotify":
+        uri = str(donnees.get("uri", ""))
+        if not re.fullmatch(r"spotify:track:[A-Za-z0-9]{22}", uri):
+            raise ValueError("titre Spotify invalide")
+        oui = bool(donnees.get("like", True))
+        rc.liker(uri, oui)
+        etat_like.update(uri=uri, like=oui, expire=time.time() + CACHE_LIKE_S)
+        print(f"interface web : {'like' if oui else 'like retire'} : {uri}", flush=True)
+        return {"like": oui}
+    if source != "radio":
+        raise ValueError("source inconnue")
+    double = lire_config().get("double") or {}
+    if not double.get("playlist_id"):
+        raise ValueError("aucune playlist choisie (Réglages, section Double appui)")
+    if "[playing]" not in subprocess.run(["mpc", "status"], capture_output=True, text=True, timeout=5).stdout:
+        raise ValueError("la radio ne joue pas")
+    url = subprocess.run(["mpc", "-f", "%file%", "current"], capture_output=True, text=True, timeout=5).stdout.strip()
+    t = titre_radio_affiche(url)   # le titre affiche, sinon la meme recherche que le double appui
+    cherche = (t["artiste"], t["titre"]) if t and t.get("artiste") and t.get("titre") else rc.titre_radio(url)
+    if not cherche:
+        raise ValueError("titre en cours inconnu")
+    trouve = rc.chercher(*cherche)
+    if not trouve:
+        raise ValueError(f"« {cherche[0]} - {cherche[1]} » introuvable sur Spotify")
+    uri, quoi = trouve
+    res = {"titre": quoi, "playlist": double.get("playlist_nom") or "la playlist"}
+    if rc.dans_playlist(double["playlist_id"], uri):
+        return {**res, "resultat": "deja"}
+    rc.ajouter(double["playlist_id"], uri)
+    print(f"interface web : ajoute a la playlist : {quoi}", flush=True)
+    return {**res, "resultat": "ajoute"}
 
 
 # --- generation des voix -------------------------------------------------
@@ -439,7 +497,7 @@ class Admin(BaseHTTPRequestHandler):
         auth = rc.lire_auth()
         spotify = {"connecte": bool(auth.get("refresh_token")), "nom": auth.get("nom", ""),
                    "client_id": auth.get("client_id") or connexion.get("client_id", ""), "redirect": rc.REDIRECT,
-                   "lecture": rc.peut_lire(), "likes": rc.peut_lire_likes()}
+                   "lecture": rc.peut_lire(), "likes": rc.peut_lire_likes(), "liker": rc.peut_liker()}
         return {"stations": lire_stations(), "annonces": lire_annonces(cfg), "triple": triple,
                 "arret_auto_min": cfg.get("arret_auto_min", 60),
                 "double": cfg.get("double", {}), "spotify": spotify, "generation": generation,
@@ -491,6 +549,8 @@ class Admin(BaseHTTPRequestHandler):
             if chemin == "/api/lecture":   # hors verrou : radio-bouton peut mettre quelques secondes
                 choisir_source(donnees)
                 return self.repondre(200, {"ok": True})
+            if chemin == "/api/like":   # hors verrou : appels a l'API Spotify
+                return self.repondre(200, aimer(donnees))
             with verrou:
                 if chemin == "/api/stations":
                     ecrire_stations(donnees.get("stations", []))
@@ -680,7 +740,14 @@ pre{background:var(--champ);border:1px solid var(--bord);border-radius:7px;paddi
 .progression{display:flex;align-items:center;gap:10px;margin-top:14px;font-size:12px;color:var(--doux);font-variant-numeric:tabular-nums}
 .progression .barre{flex:1;height:4px;border-radius:2px;background:var(--bord);overflow:hidden}
 .progression .barre div{height:100%;background:var(--accent);width:0}
-#l-arret{margin-top:16px;min-height:44px;padding:8px 22px;border-radius:99px;font-weight:600}
+.l-actions{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;margin-top:16px}
+.l-actions:not(:has(button:not([hidden]))){display:none}
+.l-actions button{min-height:44px;max-width:100%;padding:8px 20px;border-radius:99px;font-weight:600;display:inline-flex;align-items:center;gap:8px}
+.l-actions button span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.l-actions svg{width:20px;height:20px;flex:none;fill:currentColor}
+#l-like[aria-pressed=true]{color:#e0245e;border-color:currentColor}
+@media (prefers-color-scheme:dark){#l-like[aria-pressed=true]{color:#ff6b93}}
+#l-like:disabled{opacity:.6;cursor:progress}
 .sources{display:flex;flex-direction:column;gap:8px}
 .source{display:flex;align-items:center;gap:12px;width:100%;min-height:58px;padding:10px 14px;border-radius:12px;text-align:left;background:var(--champ);font-size:16px;-webkit-tap-highlight-color:transparent}
 .source:active{transform:scale(.99)}
@@ -700,7 +767,7 @@ pre{background:var(--champ);border:1px solid var(--bord);border-radius:7px;paddi
   .lecture{grid-template-columns:auto minmax(0,1fr);justify-items:start;text-align:left;gap:20px;align-items:center}
   .pochette{width:150px}
   .pochette.vide{width:110px}
-  .l-source{justify-content:flex-start}
+  .l-source,.l-actions{justify-content:flex-start}
   .l-titre{font-size:23px}
   .sources{display:grid;grid-template-columns:1fr 1fr}
   .sources .spotify,.sources .sep{grid-column:1/-1}
@@ -732,7 +799,10 @@ pre{background:var(--champ);border:1px solid var(--bord);border-radius:7px;paddi
       <div class="progression" id="l-progression" hidden>
         <span id="l-pos"></span><div class="barre"><div id="l-barre"></div></div><span id="l-duree"></span>
       </div>
-      <button id="l-arret" hidden>■ Arrêter</button>
+      <div class="l-actions">
+        <button id="l-like" aria-pressed="false" hidden></button>
+        <button id="l-arret" hidden>■ Arrêter</button>
+      </div>
     </div>
   </div>
 </section>
@@ -1013,7 +1083,8 @@ function afficherSpotify(e) {
   $("#sp-redirect").textContent = sp.redirect;
   $("#sp-deconnecte").hidden = sp.connecte; $("#sp-connecte").hidden = !sp.connecte;
   if (!$("#sp-client").value) $("#sp-client").value = sp.client_id || "";
-  $("#sp-nom").textContent = sp.connecte ? `Connecté à Spotify : ${sp.nom}` : "";
+  $("#sp-nom").textContent = !sp.connecte ? "" : `Connecté à Spotify : ${sp.nom}`
+    + (sp.liker ? "" : " (pour le bouton « J'aime » de l'onglet Lecture, déconnecter puis se reconnecter)");
   $("#sp-actuelle").textContent = d.playlist_id ? `Playlist actuelle : ${d.playlist_nom || d.playlist_id}` : "Aucune playlist choisie.";
   if (sp.connecte) chargerPlaylists(d.playlist_id);
   if (tripleEtat) {   // connexion ou deconnexion : avertissement et liste du triple appui a jour
@@ -1238,8 +1309,47 @@ function dessinerLecture() {
   $("#l-arret").hidden = l.etat !== "lecture" && l.etat !== "lancement";
   $("#l-pochette").classList.toggle("vide", !(l.source === "spotify" ? l.pochette : l.source === "radio" && (l.visuel || l.logo)));
   dessinerProgression();
+  dessinerLike();
   dessinerSources();
 }
+// bouton « j'aime » : titres likes pour Spotify, playlist du double appui pour la radio
+const COEUR_VIDE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16.5 3c-1.74 0-3.41.81-4.5 2.09C10.91 3.81 9.24 3 7.5 3 4.42 3 2 5.42 2 8.5c0 3.78 3.4 6.86 8.55 11.54L12 21.35l1.45-1.32C18.6 15.36 22 12.28 22 8.5 22 5.42 19.58 3 16.5 3zm-4.4 15.55-.1.1-.1-.1C7.14 14.24 4 11.39 4 8.5 4 6.5 5.5 5 7.5 5c1.54 0 3.04.99 3.57 2.36h1.87C13.46 5.99 14.96 5 16.5 5c2 0 3.5 1.5 3.5 3.5 0 2.89-3.14 5.74-7.9 10.05z"/></svg>';
+const COEUR_PLEIN = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>';
+const ajoutsRadio = {};   // « station|artiste|titre » -> "ajoute" ou "deja", pour la session
+let likeEnCours = false;
+function cleRadio(l) { return [l.station, l.artiste, l.titre].join("|"); }
+function dessinerLike() {
+  const l = enCours || {}, a = l.ajout || {}, b = $("#l-like");
+  let texte = "", presse = false;
+  if (l.source === "spotify" && l.uri && a.connecte) {
+    presse = l.like === true; texte = presse ? "Aimé" : "J'aime";
+    b.title = presse ? "Retirer des titres likés" : "Ajouter aux titres likés";
+  } else if (l.source === "radio" && l.etat === "lecture" && l.artiste && l.titre && a.connecte && a.playlist) {
+    const r = ajoutsRadio[cleRadio(l)]; presse = !!r;
+    texte = (r === "deja" ? "Déjà dans " : r ? "Ajouté à " : "Ajouter à ") + a.playlist;
+    b.title = "Ajouter le titre à la playlist du double appui";
+  }
+  b.hidden = !texte; b.disabled = likeEnCours; b.setAttribute("aria-pressed", presse);
+  b.innerHTML = (presse ? COEUR_PLEIN : COEUR_VIDE) + `<span>${esc(texte)}</span>`;
+}
+async function aimer() {
+  const l = enCours;
+  if (!l || likeEnCours) return;
+  likeEnCours = true; dessinerLike();
+  try {
+    if (l.source === "spotify") {
+      const r = await api("/api/like", {source: "spotify", uri: l.uri, like: l.like !== true});
+      if (enCours && enCours.uri === l.uri) enCours.like = r.like;
+      toast(r.like ? "Ajouté aux titres likés" : "Retiré des titres likés");
+    } else {
+      const cle = cleRadio(l), r = await api("/api/like", {source: "radio"});
+      ajoutsRadio[cle] = r.resultat;
+      toast(`${r.resultat === "deja" ? "Déjà dans" : "Ajouté à"} ${r.playlist} : ${r.titre}`);
+    }
+  } catch (err) { toast(err.message); }
+  likeEnCours = false; dessinerLike();
+}
+$("#l-like").onclick = aimer;
 function sourceActive(l, cle) {
   if (!l || (l.etat !== "lecture" && l.etat !== "lancement")) return false;
   return cle === "spotify" ? l.source === "spotify" : l.source === "radio" && "radio:" + l.station === cle;

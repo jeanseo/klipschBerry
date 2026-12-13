@@ -2,7 +2,7 @@
 
 - textes par defaut des annonces systeme et nom des fichiers de voix
 - titre en cours sur une radio (OpenAPI puis livemeta de Radio France, sinon titre ICY via MPD)
-- API web Spotify (OAuth PKCE) : recherche d'un titre, ajout a une playlist,
+- API web Spotify (OAuth PKCE) : recherche d'un titre, ajout a une playlist, titres likes,
   lecture d'une playlist a partir d'un titre tire au hasard
 """
 import base64
@@ -233,7 +233,7 @@ def titre_radio(url_flux):
 
 REDIRECT = "http://127.0.0.1:8888/callback"
 SCOPES = ("playlist-read-private playlist-read-collaborative playlist-modify-public playlist-modify-private"
-          " user-modify-playback-state user-read-playback-state user-library-read")
+          " user-modify-playback-state user-read-playback-state user-library-read user-library-modify")
 SCOPES_LECTURE = {"user-modify-playback-state", "user-read-playback-state"}   # triple appui en mode playlist
 LIKES = "likes"   # pseudo-playlist « Titres likés » (bibliotheque, /me/tracks)
 APPAREIL = "Klipsch"   # nom Spotify Connect de soloist (soloist.service)
@@ -241,7 +241,9 @@ API = "https://api.spotify.com/v1"
 
 
 class ErreurSpotify(Exception):
-    pass
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code   # statut HTTP de l'API web, s'il y en a un
 
 
 def lire_auth():
@@ -337,7 +339,7 @@ def api(methode, chemin, params=None, corps=None):
     try:
         return lire_json_url(url, timeout=10, data=data, headers=entetes, method=methode)
     except urllib.error.HTTPError as e:
-        raise ErreurSpotify(f"{methode} {chemin} : HTTP {e.code} {e.read().decode(errors='replace')[:200]}")
+        raise ErreurSpotify(f"{methode} {chemin} : HTTP {e.code} {e.read().decode(errors='replace')[:200]}", e.code)
     except ValueError:
         if methode == "GET":
             raise ErreurSpotify(f"GET {chemin} : réponse illisible")
@@ -351,6 +353,44 @@ def peut_lire():
 
 def peut_lire_likes():
     return "user-library-read" in lire_auth().get("scope", "").split()
+
+
+def peut_liker():
+    return "user-library-modify" in lire_auth().get("scope", "").split()
+
+
+def uri_dans(objet):
+    """Premiere URI spotify:track: trouvee dans un objet JSON (reponse de soloist)."""
+    if isinstance(objet, str):
+        return objet if objet.startswith("spotify:track:") else None
+    valeurs = objet.values() if isinstance(objet, dict) else objet if isinstance(objet, list) else []
+    for v in valeurs:
+        u = uri_dans(v)
+        if u:
+            return u
+    return None
+
+
+def _bibliotheque(methode, uri):
+    """Titres likes : /me/library (API depuis 2026), sinon l'ancienne /me/tracks."""
+    try:
+        return api(methode, "/me/library" + ("/contains" if methode == "GET" else ""), {"uris": uri})
+    except ErreurSpotify as e:
+        if e.code not in (404, 405, 410):
+            raise
+    return api(methode, "/me/tracks" + ("/contains" if methode == "GET" else ""), {"ids": uri.rsplit(":", 1)[-1]})
+
+
+def est_like(uri):
+    r = _bibliotheque("GET", uri)
+    return bool(r and r[0])
+
+
+def liker(uri, oui=True):
+    """Ajoute le titre aux titres likes (ou l'en retire)."""
+    if not peut_liker():
+        raise ErreurSpotify("reconnecter Spotify dans l'interface web (droit de modifier les titres likés manquant)")
+    _bibliotheque("PUT" if oui else "DELETE", uri)
 
 
 def toutes_playlists():
