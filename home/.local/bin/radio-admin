@@ -320,20 +320,45 @@ def lecture_radio():
             "artiste": t.get("artiste", ""), "titre": t.get("titre", ""), "visuel": t.get("visuel", "")}
 
 
+def etat_bouton():
+    """Etat de radio-bouton : {voulu, attente, station}, ou {} s'il ne repond pas."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+            c.settimeout(2)
+            c.connect(str(SOCKET_BOUTON))
+            c.sendall(b"etat\n")
+            return json.loads(c.makefile(encoding="utf-8").readline())
+    except (OSError, ValueError):
+        return {}
+
+
+def radio_en_attente(nom):
+    """Station annoncee ou en cours de lancement (MPD ne joue pas encore)."""
+    st = next((s for s in lire_stations() if s["nom"] == nom), {})
+    return {"source": "radio", "etat": "lancement", "station": nom or "Radio", "logo": st.get("logo", ""),
+            "artiste": "", "titre": "", "visuel": ""}
+
+
 def lecture_en_cours():
-    """Ce que joue l'enceinte : Spotify en lecture, sinon la radio, sinon Spotify en pause.
+    """Ce que joue l'enceinte. Une station en cours de lancement (annonce, bouton ou interface web)
+    passe avant tout ; sinon Spotify en lecture, la radio, puis Spotify en pause.
     Avec les stations proposees au choix (celles du cycle du bouton)."""
     try:
         sp = lecture_spotify()
     except (OSError, ValueError, subprocess.SubprocessError):
         sp = None
-    radio = None
-    if not (sp and sp["etat"] == "lecture"):
+    bouton = etat_bouton()
+    e = None
+    if bouton.get("attente"):
+        e = radio_en_attente(bouton.get("station"))
+    elif not (sp and sp["etat"] == "lecture"):
         try:
-            radio = lecture_radio()
+            e = lecture_radio()
         except (OSError, subprocess.SubprocessError):
             pass
-    e = (sp if sp and sp["etat"] == "lecture" else radio or sp) or {"source": None, "etat": "arret"}
+        if not e and bouton.get("voulu"):   # flux coupe, en cours de relance
+            e = radio_en_attente(bouton.get("station"))
+    e = e or sp or {"source": None, "etat": "arret"}
     toutes = lire_stations()
     e["stations"] = [{"nom": s["nom"], "logo": s["logo"]} for s in ([s for s in toutes if s["actif"]] or toutes)]   # comme radio-bouton
     return e
@@ -1200,16 +1225,16 @@ function dessinerLecture() {
     $("#l-source").textContent = "";
     $("#l-pochette").innerHTML = ICONE_NOTE;
   }
-  $("#l-titre").textContent = l.source ? (l.titre || "Titre inconnu") : "Rien en lecture";
+  $("#l-titre").textContent = l.etat === "lancement" ? "Lancement…" : l.source ? (l.titre || "Titre inconnu") : "Rien en lecture";
   $("#l-artiste").textContent = l.source ? l.artiste || "" : "Appui court sur le bouton pour lancer la radio";
   $("#l-album").textContent = l.album || "";
-  $("#l-arret").hidden = l.etat !== "lecture";
+  $("#l-arret").hidden = l.etat !== "lecture" && l.etat !== "lancement";
   $("#l-pochette").classList.toggle("vide", !(l.source === "spotify" ? l.pochette : l.source === "radio" && (l.visuel || l.logo)));
   dessinerProgression();
   dessinerSources();
 }
 function sourceActive(l, cle) {
-  if (!l || l.etat !== "lecture") return false;
+  if (!l || (l.etat !== "lecture" && l.etat !== "lancement")) return false;
   return cle === "spotify" ? l.source === "spotify" : l.source === "radio" && "radio:" + l.station === cle;
 }
 let enAttente = null;   // source choisie, en attente de confirmation
@@ -1238,7 +1263,8 @@ async function chargerLecture() {
   clearTimeout(minuterieLecture);
   try { enCours = await api("/api/lecture"); recueA = Date.now(); dessinerLecture(); }
   catch (err) { toast(err.message); }
-  if (ongletCourant() === "lecture" && !document.hidden) minuterieLecture = setTimeout(chargerLecture, 5000);
+  const delai = enCours && enCours.etat === "lancement" ? 1500 : 5000;   // station en lancement : suivre de pres
+  if (ongletCourant() === "lecture" && !document.hidden) minuterieLecture = setTimeout(chargerLecture, delai);
 }
 setInterval(() => { if (ongletCourant() === "lecture") dessinerProgression(); }, 1000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden && ongletCourant() === "lecture") chargerLecture(); });

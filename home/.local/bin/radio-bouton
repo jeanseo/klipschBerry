@@ -68,6 +68,8 @@ eteint = False
 voulu = False      # la radio doit jouer (sinon un arret de MPD est volontaire)
 appuis = 0         # nombre d'appuis courts rapproches
 compteur = None    # declenche l'action FENETRE_APPUIS s apres le dernier appui
+preparation = False   # une station choisie dans l'interface web est en cours de lancement
+lancement = None      # thread lancer() d'une commande de l'interface web
 try:
     index = int(ETAT.read_text()) % len(STATIONS)
 except Exception:
@@ -518,9 +520,17 @@ def surveiller_enceinte():
             return
 
 def commande(ligne):
-    """Commande de radio-admin : « station <nom> », « spotify » ou « arret ». Renvoie « ok » ou l'erreur."""
-    global index
+    """Commande de radio-admin : « station <nom> », « spotify », « arret » ou « etat ».
+    Renvoie « ok », l'erreur, ou l'etat en JSON."""
+    global index, preparation, lancement
     action, _, arg = ligne.partition(" ")
+    if action == "etat":   # sans verrou : lancer() le garde pendant l'annonce
+        attente = preparation or bool(minuterie and minuterie.is_alive()) or bool(lancement and lancement.is_alive())
+        try:
+            nom = STATIONS[index][0]
+        except IndexError:
+            nom = ""
+        return json.dumps({"voulu": voulu, "attente": attente, "station": nom}, ensure_ascii=False)
     if action == "station":
         with verrou:
             recharger_stations()
@@ -531,10 +541,15 @@ def commande(ligne):
             if minuterie:
                 minuterie.cancel()
             stopper()
-        pause_spotify()
-        with verrou:
-            annoncer(voix_station(STATIONS[index]))   # comme le bouton ; lancer() attend la fin de l'annonce
-        threading.Thread(target=lancer, daemon=True).start()
+            preparation = True
+        try:
+            pause_spotify()
+            with verrou:
+                annoncer(voix_station(STATIONS[index]))   # comme le bouton ; lancer() attend la fin de l'annonce
+            lancement = threading.Thread(target=lancer, daemon=True)
+            lancement.start()
+        finally:
+            preparation = False
         print(f"interface web : station {arg}", flush=True)
         return "ok"
     if action == "spotify":
