@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Interface web d'administration du bouton radio (port 8080 par defaut, 80 via le service).
 
-- stations : nom, url du flux, prononciation, ordre (stations.tsv)
+- stations : nom, url du flux, prononciation, ordre, logo (stations.tsv)
 - generation des annonces vocales (radio-voix, seulement les manquantes)
 - annonces systeme (arret, demarrage, extinction, double appui) et morceau Spotify du triple appui (config.json)
 - connexion a l'API Spotify (PKCE) et playlist du double appui
 - etat de Spotify Soloist (expiration du build, derniere mise a jour), alerte si besoin
+- onglet Lecture : titre, artiste et source en cours (Spotify via soloist, ou station de radio),
+  choix de la source (commande envoyee a radio-bouton par le socket commande.sock)
 - onglet Journal : messages des services depuis le demarrage du Pi (journal systeme,
   lisible grace au groupe adm)
 
@@ -17,6 +19,7 @@ import os
 import time
 from datetime import datetime
 import re
+import socket
 import subprocess
 import threading
 import urllib.parse
@@ -70,13 +73,13 @@ def lire_stations():
     for ligne in STATIONS.read_text().splitlines():
         if not ligne.strip():
             continue
-        c = ligne.split("\t") + ["", "", "", ""]
+        c = ligne.split("\t") + ["", "", "", "", ""]
         try:
             volume = max(0, min(100, int(c[3])))
         except ValueError:
             volume = VOLUME_DEFAUT
         st = {"nom": c[0].strip(), "url": c[1].strip(), "prononciation": c[2].strip(), "volume": volume,
-              "actif": c[4].strip() != "0"}
+              "actif": c[4].strip() != "0", "logo": c[5].strip()}
         st["voix"] = fichier_voix(texte_lu(st))
         st["voix_ok"] = (VOIX / st["voix"]).exists()
         stations.append(st)
@@ -93,10 +96,13 @@ def ecrire_stations(stations):
         nom = " ".join(str(st.get("nom", "")).split())
         url = str(st.get("url", "")).strip()
         pron = " ".join(str(st.get("prononciation", "")).split())
+        logo = str(st.get("logo", "") or "").strip()
         if not nom:
             raise ValueError("une station n'a pas de nom")
         if not re.match(r"^https?://\S+$", url):
             raise ValueError(f"url invalide pour « {nom} »")
+        if logo and not re.match(r"^https?://\S+$", logo):
+            raise ValueError(f"adresse du logo invalide pour « {nom} »")
         try:
             volume = int(st.get("volume", VOLUME_DEFAUT))
         except (TypeError, ValueError):
@@ -104,7 +110,7 @@ def ecrire_stations(stations):
         if not 0 <= volume <= 100:
             raise ValueError(f"volume de « {nom} » entre 0 et 100")
         propre.append([nom, url, pron if pron and pron != nom else "", str(volume),
-                       "" if st.get("actif", True) else "0"])
+                       "" if st.get("actif", True) else "0", logo])
     if not propre:
         raise ValueError("il faut au moins une station")
     if all(s[4] == "0" for s in propre):
@@ -225,6 +231,141 @@ def etat_services():
     return dict(zip(SERVICES, r.stdout.split()))
 
 
+# --- lecture en cours ---------------------------------------------------
+
+SOLOIST = "/usr/local/bin/soloist"
+SOCKET_BOUTON = BASE / "commande.sock"   # commandes vers radio-bouton
+cache_radio = {}   # url du flux -> (expiration, (artiste, titre) ou None)
+CACHE_RADIO_S = 20   # menage le quota OpenAPI Radio France (1000 requetes par jour)
+
+
+def _nom(entite):
+    return (((entite or {}).get("decorations") or {}).get("identity") or {}).get("name", "")
+
+
+def lecture_spotify():
+    """Lecture Spotify si Klipsch est l'appareil actif, sinon None."""
+    st = subprocess.run([SOLOIST, "ctl", "status"], capture_output=True, text=True, timeout=5).stdout
+    if "active device: yes" not in st:
+        return None
+    now = json.loads(subprocess.run([SOLOIST, "ctl", "now", "--json"], capture_output=True, text=True, timeout=5).stdout)
+    item = now.get("item") or {}
+    if not item:
+        return None
+    dec = item.get("decorations") or {}
+    pochettes = {c.get("size"): c.get("url") for c in (dec.get("visual_identity") or {}).get("cover") or []}
+    joue = now.get("status") == "playing"
+    pos = now.get("position") or {}
+    position = pos.get("position_ms") or 0
+    if joue and pos.get("timestamp_ms"):   # position a l'instant present
+        position += (time.time() * 1000 - pos["timestamp_ms"]) * (pos.get("speed") or 1)
+    duree = (dec.get("playback") or {}).get("duration_ms") or 0
+    return {"source": "spotify", "etat": "lecture" if joue else "pause",
+            "titre": _nom(item), "artiste": ", ".join(filter(None, (_nom(c.get("entity")) for c in dec.get("creators") or []))),
+            "album": _nom((dec.get("parent") or {}).get("entity")), "contexte": _nom(now.get("context")),
+            "pochette": pochettes.get("default") or pochettes.get("large") or next(iter(pochettes.values()), ""),
+            "position_ms": int(min(position, duree) if duree else position), "duree_ms": duree}
+
+
+def infos_livemeta(slug):
+    """Titre, artiste et visuel (pochette ou emission) d'apres livemeta, du niveau le plus fin au plus large."""
+    sid = rc.RADIOFRANCE.get(slug)
+    if sid is None:
+        return None
+    d = rc.lire_json_url(f"https://api.radiofrance.fr/livemeta/pull/{sid}")
+    maintenant = time.time() - rc.LATENCE_FLUX
+    for niveau in reversed(d.get("levels") or []):
+        for k in reversed(niveau.get("items") or []):
+            st = d["steps"][k]
+            if st["start"] <= maintenant <= st["end"] + 5 and st.get("title"):
+                return {"artiste": st.get("authors") or st.get("performers") or "", "titre": st["title"],
+                        "visuel": st.get("visual") or ""}
+    return None
+
+
+def titre_radio_affiche(url):
+    """{artiste, titre, visuel} d'une radio, en cache : livemeta (sans quota, avec pochette) d'abord,
+    puis OpenAPI, puis titre ICY. None si inconnu."""
+    maintenant = time.time()
+    c = cache_radio.get(url)
+    if c and c[0] > maintenant:
+        return c[1]
+    t, slug = None, rc._slug(url)
+    if slug:
+        try:
+            t = infos_livemeta(slug)
+        except Exception:
+            t = None
+        if not t:
+            try:
+                a = rc.titre_openapi(slug)
+                t = a and {"artiste": a[0], "titre": a[1], "visuel": ""}
+            except Exception:
+                t = None
+    if not t:
+        a = rc.titre_icy()
+        t = a and {"artiste": a[0], "titre": a[1], "visuel": ""}
+    cache_radio.clear()
+    cache_radio[url] = (maintenant + CACHE_RADIO_S, t)
+    return t
+
+
+def lecture_radio():
+    if "[playing]" not in subprocess.run(["mpc", "status"], capture_output=True, text=True, timeout=5).stdout:
+        return None
+    url = subprocess.run(["mpc", "-f", "%file%", "current"], capture_output=True, text=True, timeout=5).stdout.strip()
+    st = next((s for s in lire_stations() if s["url"] == url), {})
+    t = titre_radio_affiche(url) or {}
+    return {"source": "radio", "etat": "lecture", "station": st.get("nom") or "Radio", "logo": st.get("logo", ""),
+            "artiste": t.get("artiste", ""), "titre": t.get("titre", ""), "visuel": t.get("visuel", "")}
+
+
+def lecture_en_cours():
+    """Ce que joue l'enceinte : Spotify en lecture, sinon la radio, sinon Spotify en pause.
+    Avec les stations proposees au choix (celles du cycle du bouton)."""
+    try:
+        sp = lecture_spotify()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        sp = None
+    radio = None
+    if not (sp and sp["etat"] == "lecture"):
+        try:
+            radio = lecture_radio()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    e = (sp if sp and sp["etat"] == "lecture" else radio or sp) or {"source": None, "etat": "arret"}
+    toutes = lire_stations()
+    e["stations"] = [{"nom": s["nom"], "logo": s["logo"]} for s in ([s for s in toutes if s["actif"]] or toutes)]   # comme radio-bouton
+    return e
+
+
+def commande_bouton(ligne):
+    """Envoie une commande a radio-bouton (socket local) ; ValueError si elle echoue."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+            c.settimeout(15)
+            c.connect(str(SOCKET_BOUTON))
+            c.sendall((ligne + "\n").encode())
+            reponse = c.makefile(encoding="utf-8").readline().strip()
+    except OSError as e:
+        raise ValueError(f"radio-bouton injoignable ({e})")
+    if reponse != "ok":
+        raise ValueError(reponse or "radio-bouton n'a pas répondu")
+
+
+def choisir_source(donnees):
+    source = donnees.get("source")
+    if source == "radio":
+        nom = str(donnees.get("station", "")).strip()
+        if not nom or "\n" in nom:
+            raise ValueError("choisir une station")
+        commande_bouton(f"station {nom}")
+    elif source in ("spotify", "arret"):
+        commande_bouton(source)
+    else:
+        raise ValueError("source inconnue")
+
+
 # --- generation des voix -------------------------------------------------
 
 def generer_voix():
@@ -286,6 +427,8 @@ class Admin(BaseHTTPRequestHandler):
                 return self.repondre(200, {"lignes": journal(service, n), "services": etat_services()})
             except (OSError, subprocess.SubprocessError) as e:
                 return self.repondre(500, {"erreur": f"journal illisible : {e}"})
+        if chemin == "/api/lecture":
+            return self.repondre(200, lecture_en_cours())
         if chemin == "/api/soloist":
             return self.repondre(200, etat_soloist())
         if chemin == "/api/etat":
@@ -313,6 +456,9 @@ class Admin(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length") or 0)
             donnees = json.loads(self.rfile.read(n) or b"{}")
+            if chemin == "/api/lecture":   # hors verrou : radio-bouton peut mettre quelques secondes
+                choisir_source(donnees)
+                return self.repondre(200, {"ok": True})
             with verrou:
                 if chemin == "/api/stations":
                     ecrire_stations(donnees.get("stations", []))
@@ -487,6 +633,46 @@ pre{background:var(--champ);border:1px solid var(--bord);border-radius:7px;paddi
 .annonce .infos{grid-column:2}
 #annonces{margin-bottom:12px}
 @media (max-width:560px){.annonce{grid-template-columns:1fr}.annonce .infos{grid-column:1}}
+/* onglet Lecture : pense d'abord pour le telephone */
+.lecture{display:grid;grid-template-columns:minmax(0,1fr);justify-items:center;text-align:center;gap:14px}
+.lecture>div:last-child{width:100%;min-width:0}
+.pochette{width:min(220px,62vw);aspect-ratio:1;border-radius:12px;background:var(--fond);border:1px solid var(--bord);display:grid;place-items:center;overflow:hidden;color:var(--doux)}
+.pochette img{width:100%;height:100%;object-fit:cover;display:block}
+.pochette svg{width:44px;height:44px;fill:currentColor}
+.pochette.vide{width:96px;border-radius:50%}
+.l-source{font-size:13px;color:var(--doux);text-transform:uppercase;letter-spacing:.04em;margin:0 0 6px;display:flex;gap:8px;align-items:center;justify-content:center;flex-wrap:wrap}
+.l-source .etat{text-transform:none;letter-spacing:0;border:1px solid var(--bord);border-radius:99px;padding:0 8px}
+.l-titre{font-size:21px;font-weight:650;line-height:1.25;margin:0;overflow-wrap:anywhere}
+.l-artiste{font-size:16px;margin:4px 0 0;overflow-wrap:anywhere}
+.l-album{font-size:14px;color:var(--doux);margin:2px 0 0;overflow-wrap:anywhere}
+.progression{display:flex;align-items:center;gap:10px;margin-top:14px;font-size:12px;color:var(--doux);font-variant-numeric:tabular-nums}
+.progression .barre{flex:1;height:4px;border-radius:2px;background:var(--bord);overflow:hidden}
+.progression .barre div{height:100%;background:var(--accent);width:0}
+#l-arret{margin-top:16px;min-height:44px;padding:8px 22px;border-radius:99px;font-weight:600}
+.sources{display:flex;flex-direction:column;gap:8px}
+.source{display:flex;align-items:center;gap:12px;width:100%;min-height:58px;padding:10px 14px;border-radius:12px;text-align:left;background:var(--champ);font-size:16px;-webkit-tap-highlight-color:transparent}
+.source:active{transform:scale(.99)}
+.source svg{width:24px;height:24px;flex:none;fill:var(--doux)}
+.source img,.l-source img{width:36px;height:36px;flex:none;border-radius:7px;object-fit:cover;background:var(--fond)}
+.l-source img{width:20px;height:20px;border-radius:4px}
+.champs .logo{grid-column:1/-1;display:flex;gap:8px;align-items:center}
+.champs .logo img{width:34px;height:34px;flex:none;border-radius:6px;object-fit:cover;border:1px solid var(--bord)}
+.source .nom{flex:1;min-width:0;overflow-wrap:anywhere;font-weight:500}
+.source .detail{font-size:13px;color:var(--doux);white-space:nowrap}
+.source[aria-pressed=true]{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 10%,var(--champ))}
+.source[aria-pressed=true] svg,.source[aria-pressed=true] .detail{fill:var(--accent);color:var(--accent)}
+.source svg.logo-spotify,.source[aria-pressed=true] svg.logo-spotify{width:36px;height:36px;fill:#1ed760}
+.source.attente .detail::after{content:"…"}
+.sources .sep{font-size:13px;color:var(--doux);margin:10px 2px 0}
+@media (min-width:600px){
+  .lecture{grid-template-columns:auto minmax(0,1fr);justify-items:start;text-align:left;gap:20px;align-items:center}
+  .pochette{width:150px}
+  .pochette.vide{width:110px}
+  .l-source{justify-content:flex-start}
+  .l-titre{font-size:23px}
+  .sources{display:grid;grid-template-columns:1fr 1fr}
+  .sources .spotify,.sources .sep{grid-column:1/-1}
+}
 #toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:var(--texte);color:var(--fond);padding:9px 16px;border-radius:9px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:calc(100% - 32px)}
 #toast.vu{opacity:1}
 @media (max-width:560px){.champs{grid-template-columns:1fr}.station{grid-template-columns:30px 16px 1fr auto}}
@@ -497,9 +683,33 @@ pre{background:var(--champ);border:1px solid var(--bord);border-radius:7px;paddi
 <h1>Radio Klipsch</h1>
 <div id="alertes" class="alertes" hidden></div>
 <nav class="onglets" role="tablist">
+  <a href="#lecture" role="tab" data-onglet="lecture">Lecture</a>
   <a href="#reglages" role="tab" data-onglet="reglages">Réglages</a>
   <a href="#journal" role="tab" data-onglet="journal">Journal</a>
 </nav>
+
+<div id="onglet-lecture" hidden>
+<section>
+  <div class="lecture">
+    <div class="pochette" id="l-pochette"></div>
+    <div>
+      <p class="l-source" id="l-source"></p>
+      <p class="l-titre" id="l-titre"></p>
+      <p class="l-artiste" id="l-artiste"></p>
+      <p class="l-album" id="l-album"></p>
+      <div class="progression" id="l-progression" hidden>
+        <span id="l-pos"></span><div class="barre"><div id="l-barre"></div></div><span id="l-duree"></span>
+      </div>
+      <button id="l-arret" hidden>■ Arrêter</button>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="tete" style="margin-bottom:10px"><h2>Source</h2></div>
+  <div class="sources" id="l-sources"></div>
+</section>
+</div>
 
 <div id="onglet-journal" hidden>
 <section>
@@ -687,6 +897,7 @@ function dessiner() {
         <input data-c="nom" placeholder="Nom" value="${esc(st.nom)}" aria-label="Nom">
         <input data-c="prononciation" placeholder="Prononciation (${esc(st.nom || "facultatif")})" value="${esc(st.prononciation)}" aria-label="Prononciation">
         <input class="url" data-c="url" placeholder="https://… url du flux" value="${esc(st.url)}" aria-label="URL du flux">
+        <div class="logo">${st.logo ? `<img src="${esc(st.logo)}" alt="" data-apercu>` : ""}<input data-c="logo" placeholder="https://… logo de la station (facultatif)" value="${esc(st.logo || "")}" aria-label="Adresse du logo"></div>
         <div class="infos"><label class="coche" title="Une station désactivée est sautée par le bouton"><input type="checkbox" data-actif${st.actif === false ? "" : " checked"}>Active</label>
           <label class="vol" title="Volume de la station (100 % = maximum ; 60 % ≈ ancien niveau)">Volume
           <input type="range" min="10" max="100" step="5" data-vol value="${st.volume ?? 60}"><span data-volv>${st.volume ?? 60} %</span></label>
@@ -707,7 +918,8 @@ function dessiner() {
     vol.oninput = () => { st.volume = Number(vol.value); d.querySelector("[data-volv]").textContent = vol.value + " %"; marquer(true); };
     d.querySelectorAll("input[data-c]").forEach(inp => inp.oninput = () => {
       st[inp.dataset.c] = inp.value;
-      if (inp.dataset.c !== "url") delete st.voix_ok;
+      if (inp.dataset.c === "nom" || inp.dataset.c === "prononciation") delete st.voix_ok;
+      if (inp.dataset.c === "logo") { const im = d.querySelector("[data-apercu]"); if (im) im.src = inp.value; }
       marquer(true);
     });
     d.querySelector(".poignee").onpointerdown = e => { if (st.actif !== false) glisser(e, d); };
@@ -866,7 +1078,7 @@ function secondes(t) {
   throw new Error("Départ : format m:ss ou secondes");
 }
 
-$("#ajouter").onclick = () => { stations.push({nom: "", url: "", prononciation: "", volume: 60}); marquer(true); dessiner(); $("#liste .station:last-child input").focus(); };
+$("#ajouter").onclick = () => { stations.push({nom: "", url: "", prononciation: "", volume: 60, logo: ""}); marquer(true); dessiner(); $("#liste .station:last-child input").focus(); };
 $("#enregistrer").onclick = async () => {
   try {
     const e = await api("/api/stations", {stations});
@@ -909,12 +1121,14 @@ $("#enr-veille").onclick = async () => {
 
 // --- onglets et journal
 let lignesJournal = [], minuterieJournal = null;
+function ongletCourant() { return ["#journal", "#reglages"].includes(location.hash) ? location.hash.slice(1) : "lecture"; }
 function montrerOnglet() {
-  const o = location.hash === "#journal" ? "journal" : "reglages";
+  const o = ongletCourant();
   document.querySelectorAll(".onglets a").forEach(a => a.setAttribute("aria-selected", a.dataset.onglet === o));
-  $("#onglet-journal").hidden = o !== "journal"; $("#onglet-reglages").hidden = o !== "reglages";
-  clearTimeout(minuterieJournal);
+  for (const n of ["lecture", "journal", "reglages"]) $("#onglet-" + n).hidden = o !== n;
+  clearTimeout(minuterieJournal); clearTimeout(minuterieLecture);
   if (o === "journal") chargerJournal();
+  if (o === "lecture") chargerLecture();
   chargerSoloist();
 }
 function heure(ms) {
@@ -958,6 +1172,77 @@ async function chargerSoloist() {
 $("#so-maj").onclick = async () => {
   try { await api("/api/soloist/maj", {}); toast("Mise à jour lancée"); chargerSoloist(); } catch (err) { toast(err.message); }
 };
+// --- lecture en cours
+let enCours = null, recueA = 0, minuterieLecture = null;
+const ICONE_RADIO = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6H8.3l8.26-3.34L15.88 1 3.24 6.15C2.51 6.43 2 7.17 2 8v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2zM7 20a3 3 0 1 1 0-6 3 3 0 0 1 0 6zm13-8h-2v-2h-2v2H4V8h16v4z"/></svg>';
+const ICONE_SPOTIFY = '<svg class="logo-spotify" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 0C5.4 0 0 5.4 0 12s5.4 12 12 12 12-5.4 12-12S18.66 0 12 0zm5.521 17.34c-.24.359-.66.48-1.021.24-2.82-1.74-6.36-2.101-10.561-1.141-.418.122-.779-.179-.899-.539-.12-.421.18-.78.54-.9 4.56-1.021 8.52-.6 11.64 1.32.42.18.479.659.301 1.02zm1.44-3.3c-.301.42-.841.6-1.262.3-3.239-1.98-8.159-2.58-11.939-1.38-.479.12-1.02-.12-1.14-.6-.12-.48.12-1.021.6-1.141C9.6 9.9 15 10.561 18.72 12.84c.361.181.54.78.241 1.2zm.12-3.36C15.24 8.4 8.82 8.16 5.16 9.301c-.6.179-1.2-.181-1.38-.721-.18-.601.18-1.2.72-1.381 4.26-1.26 11.28-1.02 15.721 1.621.539.3.719 1.02.419 1.56-.299.421-1.02.599-1.559.3z"/></svg>';
+const ICONE_NOTE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z"/></svg>';
+function mmss(ms) { const s = Math.max(0, Math.floor(ms / 1000)); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); }
+function dessinerProgression() {
+  const l = enCours, p = $("#l-progression");
+  p.hidden = !(l && l.source === "spotify" && l.duree_ms);
+  if (p.hidden) return;
+  const pos = Math.min(l.duree_ms, l.position_ms + (l.etat === "lecture" ? Date.now() - recueA : 0));
+  $("#l-pos").textContent = mmss(pos); $("#l-duree").textContent = mmss(l.duree_ms);
+  $("#l-barre").style.width = (100 * pos / l.duree_ms) + "%";
+}
+function dessinerLecture() {
+  const l = enCours || {source: null};
+  const pause = l.etat === "pause" ? ' <span class="etat">en pause</span>' : "";
+  if (l.source === "spotify") {
+    $("#l-source").innerHTML = "Spotify" + (l.contexte ? " · " + esc(l.contexte) : "") + pause;
+    $("#l-pochette").innerHTML = l.pochette ? `<img src="${esc(l.pochette)}" alt="">` : ICONE_NOTE;
+  } else if (l.source === "radio") {
+    $("#l-source").innerHTML = (l.logo && l.visuel ? `<img src="${esc(l.logo)}" alt="">` : "") + "Radio · " + esc(l.station);
+    const image = l.visuel || l.logo;   // pochette du titre, sinon logo de la station
+    $("#l-pochette").innerHTML = image ? `<img src="${esc(image)}" alt="">` : ICONE_RADIO;
+  } else {
+    $("#l-source").textContent = "";
+    $("#l-pochette").innerHTML = ICONE_NOTE;
+  }
+  $("#l-titre").textContent = l.source ? (l.titre || "Titre inconnu") : "Rien en lecture";
+  $("#l-artiste").textContent = l.source ? l.artiste || "" : "Appui court sur le bouton pour lancer la radio";
+  $("#l-album").textContent = l.album || "";
+  $("#l-arret").hidden = l.etat !== "lecture";
+  $("#l-pochette").classList.toggle("vide", !(l.source === "spotify" ? l.pochette : l.source === "radio" && (l.visuel || l.logo)));
+  dessinerProgression();
+  dessinerSources();
+}
+function sourceActive(l, cle) {
+  if (!l || l.etat !== "lecture") return false;
+  return cle === "spotify" ? l.source === "spotify" : l.source === "radio" && "radio:" + l.station === cle;
+}
+let enAttente = null;   // source choisie, en attente de confirmation
+function dessinerSources() {
+  const l = enCours || {stations: []};
+  const ligne = (cle, nom, icone, classe = "") => {
+    const actif = enAttente ? enAttente === cle : sourceActive(l, cle);
+    const detail = enAttente === cle ? "lancement" : actif ? "en cours" : cle === "spotify" && l.source === "spotify" ? "en pause" : "";
+    return `<button class="source ${classe}${enAttente === cle ? " attente" : ""}" data-source="${esc(cle)}" aria-pressed="${actif}">${icone}<span class="nom">${esc(nom)}</span><span class="detail">${detail}</span></button>`;
+  };
+  $("#l-sources").innerHTML = ligne("spotify", "Spotify", ICONE_SPOTIFY, "spotify")
+    + '<p class="sep">Radios</p>'
+    + (l.stations || []).map(st => ligne("radio:" + st.nom, st.nom, st.logo ? `<img src="${esc(st.logo)}" alt="" loading="lazy">` : ICONE_RADIO)).join("");
+}
+async function choisirSource(cle) {
+  if (enAttente) return;
+  enAttente = cle; dessinerSources();
+  const corps = cle === "spotify" || cle === "arret" ? {source: cle} : {source: "radio", station: cle.slice(6)};
+  try { await api("/api/lecture", corps); await new Promise(r => setTimeout(r, 1500)); }
+  catch (err) { toast(err.message); }
+  enAttente = null; chargerLecture();
+}
+$("#l-sources").onclick = e => { const b = e.target.closest("[data-source]"); if (b) choisirSource(b.dataset.source); };
+$("#l-arret").onclick = () => choisirSource("arret");
+async function chargerLecture() {
+  clearTimeout(minuterieLecture);
+  try { enCours = await api("/api/lecture"); recueA = Date.now(); dessinerLecture(); }
+  catch (err) { toast(err.message); }
+  if (ongletCourant() === "lecture" && !document.hidden) minuterieLecture = setTimeout(chargerLecture, 5000);
+}
+setInterval(() => { if (ongletCourant() === "lecture") dessinerProgression(); }, 1000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden && ongletCourant() === "lecture") chargerLecture(); });
+
 $("#j-service").onchange = chargerJournal;
 $("#j-auto").onchange = chargerJournal;
 $("#j-filtre").oninput = dessinerJournal;

@@ -1,13 +1,13 @@
-France Inter	https://icecast.radiofrance.fr/franceinter-hifi.aac		60
-Fip	https://icecast.radiofrance.fr/fip-hifi.aac		60
-Fip Groove	https://icecast.radiofrance.fr/fipgroove-hifi.aac	Fip Grouve	60
-Fip Reggae	https://icecast.radiofrance.fr/fipreggae-hifi.aac		60
-Fip Jazz	https://icecast.radiofrance.fr/fipjazz-hifi.aac		60
-Fip Rock	https://icecast.radiofrance.fr/fiprock-hifi.aac		60
-Fip Monde	https://icecast.radiofrance.fr/fipworld-hifi.aac		60
-Fip Nouveautés	https://icecast.radiofrance.fr/fipnouveautes-hifi.aac		60	0
-Fip Électro	https://icecast.radiofrance.fr/fipelectro-hifi.aac		60
-Fip Métal	https://icecast.radiofrance.fr/fipmetal-hifi.aac		60
-Fip Pop	https://icecast.radiofrance.fr/fippop-hifi.aac		60
-Fip Hip-Hop	https://icecast.radiofrance.fr/fiphiphop-hifi.aac		60
-Radio Nova	https://novazz.ice.infomaniak.ch/novazz-128.mp3		60
+France Inter	https://icecast.radiofrance.fr/franceinter-hifi.aac		60		https://upload.wikimedia.org/wikipedia/commons/thumb/a/a0/France_Inter_logo_2021.svg/500px-France_Inter_logo_2021.svg.png
+Fip	https://icecast.radiofrance.fr/fip-hifi.aac		60		https://upload.wikimedia.org/wikipedia/commons/thumb/1/16/FIP_logo_2021.svg/500px-FIP_logo_2021.svg.png
+Fip Groove	https://icecast.radiofrance.fr/fipgroove-hifi.aac	Fip Grouve	60		https://www.radiofrance.fr/pikapi/images/95cf76c3-26bc-404e-be1c-b81666188c3f/400x400
+Fip Reggae	https://icecast.radiofrance.fr/fipreggae-hifi.aac		60		https://www.radiofrance.fr/pikapi/images/a242c7c5-bf1e-468b-9cb9-2154550f8be7/400x400
+Fip Jazz	https://icecast.radiofrance.fr/fipjazz-hifi.aac		60		https://www.radiofrance.fr/pikapi/images/2de59c50-9912-401e-9d1f-95a2f0b66567/400x400
+Fip Rock	https://icecast.radiofrance.fr/fiprock-hifi.aac		60		https://www.radiofrance.fr/pikapi/images/cda37279-f985-4017-bc03-2dad643c7306/400x400
+Fip Monde	https://icecast.radiofrance.fr/fipworld-hifi.aac		60		https://www.radiofrance.fr/pikapi/images/524fabe1-7645-4847-aa93-932d9835de67/400x400
+Fip Nouveautés	https://icecast.radiofrance.fr/fipnouveautes-hifi.aac		60	0	https://upload.wikimedia.org/wikipedia/commons/thumb/1/16/FIP_logo_2021.svg/500px-FIP_logo_2021.svg.png
+Fip Électro	https://icecast.radiofrance.fr/fipelectro-hifi.aac		60		https://www.radiofrance.fr/pikapi/images/bf85964f-395a-4e6a-beb4-6cc0590d20bb/400x400
+Fip Métal	https://icecast.radiofrance.fr/fipmetal-hifi.aac		60		https://www.radiofrance.fr/pikapi/images/a3406ba2-41d4-4a94-89a2-c45470d606ff/400x400
+Fip Pop	https://icecast.radiofrance.fr/fippop-hifi.aac		60		https://www.radiofrance.fr/pikapi/images/867b3aac-d06c-4f79-85a3-fc1565526889/400x400
+Fip Hip-Hop	https://icecast.radiofrance.fr/fiphiphop-hifi.aac		60		https://www.radiofrance.fr/pikapi/images/5c52d959-7ea2-4c9e-b298-5aab893a9b86/400x400
+Radio Nova	https://novazz.ice.infomaniak.ch/novazz-128.mp3		60		https://www.nova.fr/assets/img/cropped-favicon-4-t-540x540.png

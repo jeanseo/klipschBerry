@@ -39,11 +39,12 @@ Le GPIO3 est la seule broche qui peut rallumer un Pi 3 arrêté. L'I2C doit donc
 
 **http://jean-klipsch.local** (ou http://192.168.1.37), depuis le réseau local :
 
-- ajouter, supprimer, renommer et réordonner les stations, les activer ou les désactiver (une station désactivée est sautée par le bouton), régler leur volume, modifier l'url des flux, la prononciation (texte lu à la place du nom), tester un flux dans le navigateur ;
+- ajouter, supprimer, renommer et réordonner les stations, leur donner un logo (adresse d'une image, 6e colonne de `stations.tsv`), les activer ou les désactiver (une station désactivée est sautée par le bouton), régler leur volume, modifier l'url des flux, la prononciation (texte lu à la place du nom), tester un flux dans le navigateur ;
 - modifier les annonces système (« Radio arrêtée », « Radio prête », « Extinction ») ;
 - générer les annonces vocales manquantes et les écouter ;
 - connecter l'API Spotify et choisir la playlist du double appui, saisir la clé OpenAPI Radio France ;
 - délai de l'**arrêt automatique** quand l'enceinte est éteinte ;
+- onglet **Lecture** (page d'accueil) : titre, artiste et source en cours, actualisés toutes les 5 s ; pour Spotify (si l'enceinte est l'appareil actif), pochette, album, playlist et avancement ; pour la radio, nom de la station, titre diffusé et pochette si Radio France la fournit, sinon le logo de la station (livemeta de Radio France, puis OpenAPI, puis titre ICY, gardé 20 s en cache pour ménager le quota OpenAPI) ; en dessous, choix de la source : Spotify (reprise de la lecture sur l'enceinte) ou une des stations actives, et bouton « Arrêter ». La commande passe par `radio-bouton` (socket `~/.local/share/radio-bouton/commande.sock`) : un appui court continue ensuite à partir de la station choisie ;
 - onglet **Journal** : messages des services (`radio-bouton`, `radio-admin`, `soloist`, `mpd`, `soloist-update`) depuis le démarrage du Pi, avec leur état, un filtre et l'actualisation automatique ;
 - choisir ce que lance le triple appui : un morceau précis (lien `open.spotify.com`, URI `spotify:…` ou identifiant ; morceau, album ou playlist) et la seconde de départ, ou une playlist de la bibliothèque Spotify (créée ou suivie, ou les « Titres likés »), lue à partir d'un titre tiré au hasard.
 

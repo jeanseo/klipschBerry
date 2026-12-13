@@ -18,11 +18,14 @@ si l'enceinte revient ; le Pi s'eteint apres arret_auto_min minutes (config.json
 La radio s'arrete aussi quand Spotify se met a jouer sur l'enceinte.
 Si le flux s'arrete tout seul (coupure reseau, flux en panne), il est relance.
 stations.tsv et config.json sont relus a chaud (modifies par radio-admin).
+radio-admin envoie aussi des commandes (choix d'une station, Spotify, arret) sur un socket
+local : radio-bouton reste seul maitre de la radio (station courante, relance du flux).
 Les appuis courts sont comptes : l'action part FENETRE_APPUIS s apres le dernier appui.
 """
 import json
 import os
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -41,6 +44,7 @@ ETAT = BASE / "derniere"
 FICHIER_STATIONS = BASE / "stations.tsv"
 CONFIG = BASE / "config.json"
 SOLOIST = "/usr/local/bin/soloist"
+SOCKET = BASE / "commande.sock"   # commandes de radio-admin (onglet Lecture)
 
 
 def lire_stations():
@@ -513,6 +517,66 @@ def surveiller_enceinte():
             subprocess.run(["sudo", "-n", "/usr/bin/systemctl", "poweroff"])
             return
 
+def commande(ligne):
+    """Commande de radio-admin : « station <nom> », « spotify » ou « arret ». Renvoie « ok » ou l'erreur."""
+    global index
+    action, _, arg = ligne.partition(" ")
+    if action == "station":
+        with verrou:
+            recharger_stations()
+            noms = [st[0] for st in STATIONS]
+            if arg not in noms:
+                return f"station inconnue ou désactivée : {arg}"
+            index = noms.index(arg)
+            if minuterie:
+                minuterie.cancel()
+            stopper()
+        pause_spotify()
+        with verrou:
+            annoncer(voix_station(STATIONS[index]))   # comme le bouton ; lancer() attend la fin de l'annonce
+        threading.Thread(target=lancer, daemon=True).start()
+        print(f"interface web : station {arg}", flush=True)
+        return "ok"
+    if action == "spotify":
+        with verrou:
+            if minuterie:
+                minuterie.cancel()
+            stopper()
+        subprocess.run([SOLOIST, "ctl", "activate"], capture_output=True, timeout=10)
+        r = subprocess.run([SOLOIST, "ctl", "play"], capture_output=True, text=True, timeout=10)
+        print("interface web : reprise de Spotify", flush=True)
+        return "ok" if r.returncode == 0 else f"Spotify : {(r.stderr or r.stdout).strip()[:200] or 'reprise impossible'}"
+    if action == "arret":
+        with verrou:
+            if minuterie:
+                minuterie.cancel()
+            stopper()
+            annoncer(annonce_systeme("arret"))   # « Radio arrêtée », comme le maintien du bouton
+        pause_spotify()
+        print("interface web : arret", flush=True)
+        return "ok"
+    return f"commande inconnue : {action}"
+
+def ecouter_commandes():
+    SOCKET.unlink(missing_ok=True)
+    serveur = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    serveur.bind(str(SOCKET))
+    os.chmod(SOCKET, 0o600)
+    serveur.listen()
+    while True:
+        conn, _ = serveur.accept()
+        with conn:
+            try:
+                conn.settimeout(5)
+                ligne = conn.makefile(encoding="utf-8").readline().strip()
+                reponse = "extinction en cours" if eteint else commande(ligne)
+            except Exception as e:
+                reponse = f"erreur : {e}"
+            try:
+                conn.sendall((reponse + "\n").encode())
+            except OSError:
+                pass
+
 def annoncer_pret():
     attendre_sortie_usb(90)   # l'enceinte peut mettre un moment a apparaitre au boot
     annoncer(annonce_systeme("pret"))
@@ -526,5 +590,6 @@ threading.Thread(target=surveiller_spotify, daemon=True).start()
 threading.Thread(target=annoncer_pret, daemon=True).start()
 threading.Thread(target=surveiller_enceinte, daemon=True).start()
 threading.Thread(target=surveiller_flux, daemon=True).start()
+threading.Thread(target=ecouter_commandes, daemon=True).start()
 print(f"radio-bouton pret sur GPIO{GPIO}, {len(STATIONS)} stations", flush=True)
 signal.pause()
