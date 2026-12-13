@@ -44,7 +44,7 @@ Le GPIO3 est la seule broche qui peut rallumer un Pi 3 arrêté. L'I2C doit donc
 - générer les annonces vocales manquantes et les écouter ;
 - connecter l'API Spotify et choisir la playlist du double appui, saisir la clé OpenAPI Radio France ;
 - délai de l'**arrêt automatique** quand l'enceinte est éteinte ;
-- onglet **Lecture** (page d'accueil) : titre, artiste et source en cours, actualisés toutes les 5 s ; pour Spotify (si l'enceinte est l'appareil actif), pochette, album, playlist et avancement ; pour la radio, nom de la station, titre diffusé et pochette si Radio France la fournit, sinon le logo de la station (livemeta de Radio France, puis OpenAPI, puis titre ICY, gardé 20 s en cache pour ménager le quota OpenAPI) ; en dessous, choix de la source : Spotify (reprise de la lecture sur l'enceinte) ou une des stations actives, et bouton « Arrêter ». La commande passe par `radio-bouton` (socket `~/.local/share/radio-bouton/commande.sock`) : un appui court continue ensuite à partir de la station choisie ;
+- onglet **Lecture** (page d'accueil) : titre, artiste et source en cours, actualisés toutes les 5 s ; pour Spotify (si l'enceinte est l'appareil actif), pochette, album, playlist et avancement ; pour la radio, nom de la station, titre diffusé et pochette si Radio France la fournit, sinon le logo de la station (livemeta de Radio France, puis OpenAPI, puis API Nova, puis titre ICY, gardé 20 s en cache pour ménager le quota OpenAPI) ; en dessous, choix de la source : Spotify (reprise de la lecture sur l'enceinte) ou une des stations actives, et bouton « Arrêter ». La commande passe par `radio-bouton` (socket `~/.local/share/radio-bouton/commande.sock`) : un appui court continue ensuite à partir de la station choisie ;
 - onglet **Journal** : messages des services (`radio-bouton`, `radio-admin`, `soloist`, `mpd`, `soloist-update`) depuis le démarrage du Pi, avec leur état, un filtre et l'actualisation automatique ;
 - choisir ce que lance le triple appui : un morceau précis (lien `open.spotify.com`, URI `spotify:…` ou identifiant ; morceau, album ou playlist) et la seconde de départ, ou une playlist de la bibliothèque Spotify (créée ou suivie, ou les « Titres likés »), lue à partir d'un titre tiré au hasard.
 
@@ -60,6 +60,7 @@ Le titre en cours vient :
 
 - de Spotify, si l'enceinte est l'appareil Spotify actif et joue ;
 - sinon de la radio, pour France Inter et les Fip : [OpenAPI Radio France](https://developers.radiofrance.fr) (GraphQL, clé personnelle à saisir dans l'interface web, 1000 requêtes par jour), puis en secours l'API publique « livemeta » (qui n'a ni Fip Pop ni Fip Hip-Hop) ;
+- pour Radio Nova (et ses webradios), de l'API du site nova.fr (`https://www.nova.fr/api/tracks`, non documentée), le flux ne transmettant pas de titre ;
 - pour les autres radios, du titre ICY du flux.
 
 Le titre est ensuite cherché sur Spotify, en vérifiant l'artiste.

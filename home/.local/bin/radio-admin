@@ -285,7 +285,7 @@ def infos_livemeta(slug):
 
 def titre_radio_affiche(url):
     """{artiste, titre, visuel} d'une radio, en cache : livemeta (sans quota, avec pochette) d'abord,
-    puis OpenAPI, puis titre ICY. None si inconnu."""
+    puis OpenAPI, puis l'API Nova, puis titre ICY. None si inconnu."""
     maintenant = time.time()
     c = cache_radio.get(url)
     if c and c[0] > maintenant:
@@ -303,6 +303,11 @@ def titre_radio_affiche(url):
                     t["visuel"] = ""
             except Exception:
                 t = None
+    if not t:
+        try:
+            t = rc.infos_nova(url)
+        except Exception:
+            t = None
     if not t:
         a = rc.titre_icy()
         t = a and {"artiste": a[0], "titre": a[1], "visuel": ""}

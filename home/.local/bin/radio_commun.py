@@ -172,6 +172,33 @@ def titre_livemeta(slug):
     return None
 
 
+NOVA_API = "https://www.nova.fr/api/tracks"   # titres en cours de toutes les radios Nova (site nova.fr)
+NOVA = {"novazz": "nova"}   # flux -> cle de l'API, quand le nom du flux ne la contient pas
+
+
+def _cle_nova(url_flux):
+    m = re.search(r"//[^/]*nova[^/]*/([a-z0-9-]+?)(?:-\d+)?\.(?:mp3|aac)", url_flux)
+    return m and NOVA.get(m.group(1), m.group(1))
+
+
+def infos_nova(url_flux):
+    """{artiste, titre, visuel, album} pour une radio Nova d'apres l'API du site nova.fr.
+    Titre termine depuis plus d'une minute (emission, pub) : l'emission en cours, sinon None."""
+    cle = _cle_nova(url_flux)
+    if not cle:
+        return None
+    t = lire_json_url(NOVA_API, headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"}).get(cle)
+    if not t:
+        return None
+    fin = (t.get("played_at_epoch") or 0) + (t.get("duration") or 0)
+    if t.get("title") and (not t.get("duration") or time.time() < fin + 60):
+        return {"artiste": t.get("artist") or "", "titre": t["title"], "visuel": t.get("cover_url") or "", "album": ""}
+    e = t.get("current_show") or {}
+    if e.get("title"):
+        return {"artiste": "", "titre": e["title"], "visuel": e.get("image_url") or "", "album": ""}
+    return None
+
+
 def titre_icy():
     """Titre ICY lu par MPD (souvent « Artiste - Titre »)."""
     r = subprocess.run(["mpc", "-f", "%artist%\t%title%", "current"], capture_output=True, text=True).stdout.strip()
@@ -193,6 +220,12 @@ def titre_radio(url_flux):
                     return t
             except Exception as e:
                 print(f"{nom} Radio France : {e}", flush=True)
+    try:
+        t = infos_nova(url_flux)
+        if t and t["artiste"]:
+            return t["artiste"], t["titre"]
+    except Exception as e:
+        print(f"API Nova : {e}", flush=True)
     return titre_icy()
 
 
