@@ -457,13 +457,46 @@ def enceinte_presente():
 
 ABSENCE_ARRET = 10   # s sans enceinte avant de couper la radio (le selecteur de source coupe l'USB ~2 s)
 
+def sortie_usb():
+    """PipeWire a-t-il une sortie pour l'enceinte ?"""
+    try:
+        return "alsa_output.usb-Actions" in subprocess.run(["pw-cli", "ls", "Node"], capture_output=True,
+                                                          text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+
 def attendre_sortie_usb(delai=30):
     """Attend que PipeWire ait recree la sortie de l'enceinte, puis lui laisse finir son initialisation."""
     for _ in range(delai):
-        if "alsa_output.usb-Actions" in subprocess.run(["pw-cli", "ls", "Node"], capture_output=True, text=True).stdout:
+        if sortie_usb():
             break
         time.sleep(1)
     time.sleep(4)
+
+SANS_SORTIE = 20        # s avec l'enceinte branchee mais sans sortie PipeWire avant de relancer WirePlumber
+RELANCE_WP_MIN = 300    # s minimum entre deux relances, pour ne pas boucler si ca ne suffit pas
+
+def surveiller_sortie():
+    """Apres une coupure USB (selecteur de source, veille de l'enceinte), WirePlumber ne recree parfois
+    pas la sortie : il ne reste que « Dummy Output » et le son part dans le vide. On le relance alors ;
+    il reconnecte lui-meme les flux de MPD et de soloist a la nouvelle sortie."""
+    sans_sortie_depuis, derniere_relance = None, -RELANCE_WP_MIN
+    time.sleep(60)   # au demarrage, la sortie peut mettre un moment a apparaitre (annoncer_pret attend 90 s)
+    while not eteint:
+        time.sleep(5)
+        if not enceinte_presente() or sortie_usb():
+            sans_sortie_depuis = None
+            continue
+        maintenant = time.monotonic()
+        if sans_sortie_depuis is None:
+            sans_sortie_depuis = maintenant
+            continue
+        if maintenant - sans_sortie_depuis >= SANS_SORTIE and maintenant - derniere_relance >= RELANCE_WP_MIN:
+            print(f"enceinte branchee sans sortie audio depuis {SANS_SORTIE} s : relance de WirePlumber", flush=True)
+            subprocess.run(["systemctl", "--user", "restart", "wireplumber.service"], timeout=30)
+            derniere_relance, sans_sortie_depuis = time.monotonic(), None
+            attendre_sortie_usb(15)
+            print("sortie audio " + ("revenue" if sortie_usb() else "toujours absente apres la relance"), flush=True)
 
 def surveiller_enceinte():
     """Enceinte absente (eteinte) : coupe la radio apres ABSENCE_ARRET s, la reprend si l'enceinte
@@ -593,6 +626,7 @@ bouton.when_released = relache
 threading.Thread(target=surveiller_spotify, daemon=True).start()
 threading.Thread(target=annoncer_pret, daemon=True).start()
 threading.Thread(target=surveiller_enceinte, daemon=True).start()
+threading.Thread(target=surveiller_sortie, daemon=True).start()
 threading.Thread(target=surveiller_flux, daemon=True).start()
 threading.Thread(target=ecouter_commandes, daemon=True).start()
 print(f"radio-bouton pret sur GPIO{GPIO}, {len(STATIONS)} stations", flush=True)
