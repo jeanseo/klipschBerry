@@ -9,6 +9,8 @@
 - onglet Lecture : titre, artiste et source en cours (Spotify via soloist, ou station de radio),
   choix de la source (commande envoyee a radio-bouton par le socket commande.sock),
   bouton « j'aime » : titres likes pour Spotify, playlist du double appui pour la radio
+- application web installable (PWA) : manifeste, icones, service worker (ce dernier
+  seulement en contexte securise : le navigateur l'ignore en http hors localhost)
 - onglet Journal : messages des services depuis le demarrage du Pi (journal systeme,
   lisible grace au groupe adm)
 
@@ -37,6 +39,27 @@ CONFIG = BASE / "config.json"
 VOIX = BASE / "voix"
 PLAYLIST = Path.home() / ".config/mpd/playlists/radios.m3u"
 RADIO_VOIX = Path.home() / ".local/bin/radio-voix"
+WEB = Path.home() / ".local/share/radio-admin"   # icones de l'application web
+MANIFESTE = {
+    "name": "Radio Klipsch", "short_name": "Klipsch", "lang": "fr", "id": "/",
+    "start_url": "/#lecture", "scope": "/", "display": "standalone",
+    "background_color": "#f6f5f2", "theme_color": "#0a6c5a",
+    "icons": [{"src": f"/icone-{n}.png", "sizes": f"{n}x{n}", "type": "image/png", "purpose": "any maskable"} for n in (192, 512)]
+             + [{"src": "/icone.svg", "sizes": "any", "type": "image/svg+xml"}],
+}
+# reseau d'abord (l'interface doit refleter le Pi), page en cache si le Pi ne repond pas ; jamais l'API
+SERVICE_WORKER = """const CACHE = "radio-klipsch-1";
+self.addEventListener("install", e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(["/"]))); self.skipWaiting(); });
+self.addEventListener("activate", e => { e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k))))); self.clients.claim(); });
+self.addEventListener("fetch", e => {
+  const u = new URL(e.request.url);
+  if (e.request.method !== "GET" || u.origin !== location.origin || u.pathname.startsWith("/api/") || u.pathname.startsWith("/voix/")) return;
+  e.respondWith(fetch(e.request).then(r => {
+    if (r.ok) { const copie = r.clone(); caches.open(CACHE).then(c => c.put(e.request.mode === "navigate" ? "/" : e.request, copie)); }
+    return r;
+  }).catch(() => caches.match(e.request.mode === "navigate" ? "/" : e.request)));
+});
+"""
 ANNONCES_DEFAUT, ANNONCES_LIBELLES = rc.ANNONCES_DEFAUT, rc.ANNONCES_LIBELLES
 
 VOLUME_DEFAUT = 60   # meme valeur que radio-bouton
@@ -507,6 +530,13 @@ class Admin(BaseHTTPRequestHandler):
         chemin = urllib.parse.urlparse(self.path).path
         if chemin == "/":
             return self.repondre(200, PAGE, "text/html; charset=utf-8")
+        if chemin == "/manifest.webmanifest":
+            return self.repondre(200, json.dumps(MANIFESTE, ensure_ascii=False), "application/manifest+json")
+        if chemin == "/sw.js":
+            return self.repondre(200, SERVICE_WORKER, "text/javascript; charset=utf-8")
+        m = re.fullmatch(r"/(icone(?:-(?:180|192|512))?)\.(png|svg)", chemin)
+        if m and (WEB / m.group(0)[1:]).exists():
+            return self.repondre(200, (WEB / m.group(0)[1:]).read_bytes(), "image/svg+xml" if m.group(2) == "svg" else "image/png")
         if chemin == "/api/journal":
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             service = q.get("service", ["tous"])[0]
@@ -642,15 +672,24 @@ PAGE = r"""<!doctype html>
 <html lang="fr">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Radio Klipsch</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icone.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icone-180.png">
+<meta name="theme-color" content="#f6f5f2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#161616" media="(prefers-color-scheme: dark)">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Klipsch">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <style>
 :root{--fond:#f6f5f2;--carte:#fff;--texte:#1d1d1f;--doux:#6e6e73;--bord:#dcdad5;--accent:#0a6c5a;--accent-txt:#fff;--alerte:#b4471f;--ok:#1d7a3a;--champ:#fff}
 @media (prefers-color-scheme:dark){:root{--fond:#161616;--carte:#222;--texte:#ececec;--doux:#a0a0a5;--bord:#3a3a3a;--accent:#3fb59a;--accent-txt:#06221c;--alerte:#ff9a6b;--ok:#6fd38a;--champ:#1a1a1a}}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
 body{margin:0;background:var(--fond);color:var(--texte);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:860px;margin:0 auto;padding:20px 16px 80px}
+main{max-width:860px;margin:0 auto;padding:calc(20px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) calc(80px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left))}
 h1{font-size:22px;margin:0 0 4px}
 h2{font-size:17px;margin:0}
 .sous{color:var(--doux);margin:0 0 20px}
@@ -772,7 +811,7 @@ pre{background:var(--champ);border:1px solid var(--bord);border-radius:7px;paddi
   .sources{display:grid;grid-template-columns:1fr 1fr}
   .sources .spotify,.sources .sep{grid-column:1/-1}
 }
-#toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:var(--texte);color:var(--fond);padding:9px 16px;border-radius:9px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:calc(100% - 32px)}
+#toast{position:fixed;left:50%;bottom:calc(18px + env(safe-area-inset-bottom));transform:translateX(-50%);background:var(--texte);color:var(--fond);padding:9px 16px;border-radius:9px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:calc(100% - 32px)}
 #toast.vu{opacity:1}
 @media (max-width:560px){.champs{grid-template-columns:1fr}.station{grid-template-columns:30px 16px 1fr auto}}
 </style>
@@ -1421,6 +1460,8 @@ $("#rf-enr").onclick = async () => {
 window.onbeforeunload = e => { if (modifie || annoncesModifiees) { e.preventDefault(); return ""; } };
 
 api("/api/etat").then(e => { charger(e, true); if (e.generation.en_cours) suivreGeneration(); }).catch(err => toast(err.message));
+// service worker : seulement en https ou sur localhost (le navigateur le refuse en http sur le reseau local)
+if ("serviceWorker" in navigator && window.isSecureContext) navigator.serviceWorker.register("/sw.js").catch(() => {});
 </script>
 </body>
 </html>

@@ -48,6 +48,13 @@ Le GPIO3 est la seule broche qui peut rallumer un Pi 3 arrêté. L'I2C doit donc
 - onglet **Journal** : messages des services (`radio-bouton`, `radio-admin`, `soloist`, `mpd`, `soloist-update`) depuis le démarrage du Pi, avec leur état, un filtre et l'actualisation automatique ;
 - choisir ce que lance le triple appui : un morceau précis (lien `open.spotify.com`, URI `spotify:…` ou identifiant ; morceau, album ou playlist) et la seconde de départ, ou une playlist de la bibliothèque Spotify (créée ou suivie, ou les « Titres likés »), lue à partir d'un titre tiré au hasard.
 
+**Application sur le téléphone** : l'interface s'installe comme une application (PWA : nom « Klipsch », icône de radio, plein écran, ouverture sur l'onglet Lecture).
+
+- iPhone (Safari) : Partager, puis « Sur l'écran d'accueil ».
+- Android (Chrome) : menu ⋮, puis « Ajouter à l'écran d'accueil ». En http, Chrome crée un simple raccourci qui s'ouvre dans un onglet : l'installation complète (fenêtre à part) et le service worker exigent https.
+
+Le service worker (page gardée en cache quand le Pi est éteint) ne fonctionne donc qu'en https ou sur `localhost` ; en http sur le réseau local, le navigateur l'ignore, sans gêner le reste. Les icônes sont dans `home/.local/share/radio-admin/` (`icone.svg`, d'où sont tirés les PNG).
+
 `radio-bouton` relit `stations.tsv` et `config.json` à chaque appui : rien à redémarrer. Toutes les annonces sont nommées d'après le texte lu (`st-<sha1>.wav`), donc réordonner ne demande pas de régénérer. L'interface n'a pas de mot de passe : ne pas l'exposer hors du réseau local.
 
 Après des modifications faites dans l'interface, `./pull.sh` les rapatrie dans le dépôt. `./deploy.sh` refuse d'écraser des modifications non rapatriées (sauf `--force`).
@@ -111,6 +118,7 @@ Les fichiers sont rangés au même endroit que sur le Pi : `home/` correspond à
 | `home/.local/bin/radio-voix` | génère les annonces `.wav` manquantes avec Piper à partir de `stations.tsv` (`--tout` : toutes) |
 | `home/.local/bin/radio_commun.py` | code partagé : annonces par défaut, titre en cours des radios (API Radio France), API web Spotify |
 | `home/.local/bin/radio-admin` | interface web d'administration, port 80 (service `radio-admin.service`) |
+| `home/.local/share/radio-admin/` | icônes de l'application web (PWA) |
 | `etc/sysctl.d/50-radio-admin.conf` | autorise les services utilisateur à écouter sur le port 80 |
 | `etc/rpi/swap.conf.d/90-klipsch.conf` | swap en RAM seulement (zram), sans fichier sur la carte SD |
 | `etc/cloud/cloud-init.disabled` | désactive cloud-init après l'installation |
