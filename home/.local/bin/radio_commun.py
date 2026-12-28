@@ -86,7 +86,7 @@ RADIOFRANCE = {
     "franceinter": 1, "fip": 7, "fiprock": 64, "fipjazz": 65, "fipgroove": 66, "fipworld": 69,
     "fipnouveautes": 70, "fipreggae": 71, "fipelectro": 74, "fipmetal": 77,
 }
-LATENCE_FLUX = 10   # secondes de retard approximatif du flux sur le direct
+LATENCE_FLUX = 20   # secondes de retard approximatif du flux HLS sur le direct (Icecast : ~10 s)
 
 
 class ErreurRadioFrance(Exception):
@@ -126,7 +126,8 @@ def openapi(requete, cle=None):
 
 
 def _slug(url_flux):
-    m = re.search(r"icecast\.radiofrance\.fr/([a-z]+)-", url_flux)
+    """Nom de la station Radio France : flux HLS (stream.radiofrance.fr/fip/...) ou Icecast (icecast.radiofrance.fr/fip-...)."""
+    m = re.search(r"(?:stream\.radiofrance\.fr/|icecast\.radiofrance\.fr/)([a-z]+)[/-]", url_flux)
     return m.group(1) if m else None
 
 
