@@ -119,11 +119,11 @@ def mpc(*args):
 def en_lecture():
     return "[playing]" in subprocess.run(["mpc", "status"], capture_output=True, text=True).stdout
 
-def annoncer(fichier):
+def annoncer(fichier, silence=0):
     global voix
     if voix and voix.poll() is None:
         voix.terminate()
-    voix = rc.jouer_annonce(BASE / "voix" / fichier, lire_config())
+    voix = rc.jouer_annonce(BASE / "voix" / fichier, lire_config(), silence)
 
 def stopper():
     """Arret volontaire de la radio (ne pas relancer le flux)."""
@@ -624,9 +624,11 @@ def ecouter_commandes():
             except OSError:
                 pass
 
+SILENCE_PRET = 1.5   # s de souffle tres faible avant « Radio prête » : au boot, l'enceinte se reveille sur un signal et en mange le debut
+
 def annoncer_pret():
     attendre_sortie_usb(90)   # l'enceinte peut mettre un moment a apparaitre au boot
-    annoncer(annonce_systeme("pret"))
+    annoncer(annonce_systeme("pret"), silence=SILENCE_PRET)
 
 
 bouton = Button(GPIO, pull_up=True, bounce_time=0.05, hold_time=1.0, hold_repeat=True)

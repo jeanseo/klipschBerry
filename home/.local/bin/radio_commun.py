@@ -67,8 +67,35 @@ def volume_annonces(cfg=None):
         return VOLUME_ANNONCES_DEFAUT
 
 
-def jouer_annonce(chemin, cfg=None):
-    """Joue un fichier d'annonce sur l'enceinte au volume reglé ; renvoie le processus pw-play."""
+AMPLITUDE_REVEIL = 100   # souffle d'environ -50 dB (sur 32767) : quasi inaudible, mais un vrai signal
+
+def avec_silence(chemin, secondes):
+    """Copie du wav precede d'un souffle tres faible (dans /run/user). Au boot, l'enceinte ne se
+    reveille qu'en detectant un signal et mange le debut du son ; un silence numerique ne la reveille pas."""
+    import struct
+    import wave
+    sortie = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / f"silence-{Path(chemin).name}"
+    with wave.open(str(chemin)) as w:
+        params, donnees = w.getparams(), w.readframes(w.getnframes())
+    n = int(params.framerate * secondes) * params.nchannels
+    if params.sampwidth == 2:
+        preambule = struct.pack(f"<{n}h", *(random.randint(-AMPLITUDE_REVEIL, AMPLITUDE_REVEIL) for _ in range(n)))
+    else:
+        preambule = b"\0" * (n * params.sampwidth)
+    with wave.open(str(sortie), "wb") as s:
+        s.setparams(params)
+        s.writeframes(preambule + donnees)
+    return sortie
+
+
+def jouer_annonce(chemin, cfg=None, silence=0):
+    """Joue un fichier d'annonce sur l'enceinte au volume reglé, precede de `silence` secondes ;
+    renvoie le processus pw-play."""
+    if silence:
+        try:
+            chemin = avec_silence(chemin, silence)
+        except Exception as e:
+            print(f"silence avant l'annonce : {e}", flush=True)
     return subprocess.Popen(["pw-play", "--volume", f"{volume_annonces(cfg) / 100:.2f}", str(chemin)])
 
 
