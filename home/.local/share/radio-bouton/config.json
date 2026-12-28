@@ -9,7 +9,10 @@
   "annonces": {
     "arret": "Radio arrêtée",
     "pret": "Radio prête",
-    "extinction": "Extinction"
+    "extinction": "Extinction",
+    "ajout_ok": "Ajouté à la playlist",
+    "ajout_deja": "Déjà dans la playlist",
+    "ajout_echec": "Titre non trouvé"
   },
   "double": {
     "playlist_id": "6k8K8rro6MKEQBK8rY0UW6",
