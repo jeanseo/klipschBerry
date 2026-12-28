@@ -140,14 +140,22 @@ def volume_station(station):
     except (IndexError, ValueError):
         return VOLUME_DEFAUT
 
+def precharger():
+    """Connexion au flux pendant l'annonce, a volume 0 : lancer() n'aura plus qu'a remonter le volume.
+    A appeler sous le verrou, juste apres annoncer()."""
+    mpc("volume", "0")
+    mpc("clear"); mpc("add", STATIONS[index][1].strip()); mpc("play")
+
 def lancer():
     global voulu
     with verrou:
         nom, url = STATIONS[index][:2]   # colonnes facultatives : prononciation, volume
         if voix:
             voix.wait()
+        courant = subprocess.run(["mpc", "-f", "%file%", "current"], capture_output=True, text=True).stdout.strip()
+        if not (courant == url.strip() and en_lecture()):   # pas de prechargement, ou flux deja coupe
+            mpc("clear"); mpc("add", url.strip()); mpc("play")
         mpc("volume", str(volume_station(STATIONS[index])))   # mixer logiciel de MPD
-        mpc("clear"); mpc("add", url.strip()); mpc("play")
         ETAT.write_text(str(index))
         voulu = True
         print(f"lecture : {nom}", flush=True)
@@ -368,6 +376,7 @@ def simple():
         threading.Thread(target=pause_spotify, daemon=True).start()
         stopper()
         annoncer(voix_station(STATIONS[index]))
+        precharger()
         if minuterie:
             minuterie.cancel()
         minuterie = threading.Timer(DELAI, lancer)
@@ -568,6 +577,7 @@ def commande(ligne):
             pause_spotify()
             with verrou:
                 annoncer(voix_station(STATIONS[index]))   # comme le bouton ; lancer() attend la fin de l'annonce
+                precharger()
             lancement = threading.Thread(target=lancer, daemon=True)
             lancement.start()
         finally:
