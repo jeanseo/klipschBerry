@@ -522,7 +522,7 @@ class Admin(BaseHTTPRequestHandler):
                    "client_id": auth.get("client_id") or connexion.get("client_id", ""), "redirect": rc.REDIRECT,
                    "lecture": rc.peut_lire(), "likes": rc.peut_lire_likes(), "liker": rc.peut_liker()}
         return {"stations": lire_stations(), "annonces": lire_annonces(cfg), "triple": triple,
-                "arret_auto_min": cfg.get("arret_auto_min", 60),
+                "arret_auto_min": cfg.get("arret_auto_min", 60), "volume_annonces": rc.volume_annonces(cfg),
                 "double": cfg.get("double", {}), "spotify": spotify, "generation": generation,
                 "radiofrance": {"cle_fin": rc.lire_cle_rf()[-4:]}}
 
@@ -647,6 +647,16 @@ class Admin(BaseHTTPRequestHandler):
                             raise ValueError("clé invalide (format 9aa93ff5-…-…-…-…)")
                         rc.openapi("{ live(station: FIP) { song { start } } }", cle)   # verifie la cle
                     rc.ecrire_cle_rf(cle)
+                elif chemin == "/api/volume-annonces":
+                    volume = int(donnees.get("volume"))
+                    if not 5 <= volume <= 100:
+                        raise ValueError("volume des annonces entre 5 et 100 %")
+                    cfg = lire_config()
+                    cfg["volume_annonces"] = volume
+                    ecrire(CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+                    essai = next((VOIX / a["voix"] for a in lire_annonces(cfg) if a["voix_ok"]), None)
+                    if donnees.get("tester") and essai:
+                        rc.jouer_annonce(essai, cfg)   # sur l'enceinte, par-dessus la radio, pour comparer
                 elif chemin == "/api/veille":
                     minutes = int(donnees.get("minutes"))
                     if not 0 <= minutes <= 1440:
@@ -902,6 +912,11 @@ pre{background:var(--champ);border:1px solid var(--bord);border-radius:7px;paddi
     </div>
   </div>
   <div id="annonces"></div>
+  <div class="ligne" style="margin-bottom:12px">
+    <label class="coche">Volume sur l'enceinte
+      <input type="range" id="vol-annonces" min="5" max="100" step="5"><span id="vol-annonces-v"></span></label>
+  </div>
+  <p class="aide" style="margin-top:0">Indépendant du volume des radios ; une annonce est jouée sur l'enceinte à chaque réglage pour comparer.</p>
   <div id="etatvoix" class="sous" style="margin:0"></div>
   <pre id="journal" hidden></pre>
 </section>
@@ -1153,6 +1168,7 @@ function charger(e, avecTriple) {
   if (avecTriple) {
     afficherSpotify(e); afficherRadioFrance(e);
     $("#veille").value = e.arret_auto_min;
+    $("#vol-annonces").value = e.volume_annonces; $("#vol-annonces-v").textContent = e.volume_annonces + " %";
     afficherTriple(e);
   }
 }
@@ -1255,6 +1271,13 @@ $("#triple").onclick = async () => {
 document.querySelectorAll("[name=tr-mode]").forEach(r => r.onchange = () => montrerModeTriple(tripleEtat && tripleEtat.spotify));
 $("#tr-liste").onchange = () => montrerModeTriple(tripleEtat && tripleEtat.spotify);
 $("#uri").onchange = titre;
+$("#vol-annonces").oninput = () => { $("#vol-annonces-v").textContent = $("#vol-annonces").value + " %"; };
+$("#vol-annonces").onchange = async () => {
+  try { const e = await api("/api/volume-annonces", {volume: Number($("#vol-annonces").value), tester: true});
+        $("#vol-annonces").value = e.volume_annonces; $("#vol-annonces-v").textContent = e.volume_annonces + " %";
+        toast(`Annonces à ${e.volume_annonces} %`); }
+  catch (err) { toast(err.message); }
+};
 $("#enr-veille").onclick = async () => {
   try { const e = await api("/api/veille", {minutes: Number($("#veille").value)}); $("#veille").value = e.arret_auto_min;
         toast(e.arret_auto_min ? `Arrêt après ${e.arret_auto_min} min sans enceinte` : "Arrêt automatique désactivé"); }

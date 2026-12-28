@@ -123,7 +123,7 @@ def annoncer(fichier):
     global voix
     if voix and voix.poll() is None:
         voix.terminate()
-    voix = subprocess.Popen(["pw-play", str(BASE / "voix" / fichier)])
+    voix = rc.jouer_annonce(BASE / "voix" / fichier, lire_config())
 
 def stopper():
     """Arret volontaire de la radio (ne pas relancer le flux)."""

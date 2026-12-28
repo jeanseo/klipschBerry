@@ -57,6 +57,21 @@ def lire_config():
         return {}
 
 
+VOLUME_ANNONCES_DEFAUT = 100   # % ; volume_annonces dans config.json
+
+def volume_annonces(cfg=None):
+    """Volume des annonces vocales en % (5 a 100), independant du volume des radios."""
+    try:
+        return max(5, min(100, int((cfg if cfg is not None else lire_config()).get("volume_annonces", VOLUME_ANNONCES_DEFAUT))))
+    except (TypeError, ValueError):
+        return VOLUME_ANNONCES_DEFAUT
+
+
+def jouer_annonce(chemin, cfg=None):
+    """Joue un fichier d'annonce sur l'enceinte au volume reglé ; renvoie le processus pw-play."""
+    return subprocess.Popen(["pw-play", "--volume", f"{volume_annonces(cfg) / 100:.2f}", str(chemin)])
+
+
 def texte_annonce(cle, cfg=None):
     cfg = lire_config() if cfg is None else cfg
     return (cfg.get("annonces", {}).get(cle) or ANNONCES_DEFAUT[cle]).strip()
