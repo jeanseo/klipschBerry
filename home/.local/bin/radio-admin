@@ -1366,7 +1366,7 @@ function dessinerLecture() {
     $("#l-pochette").innerHTML = ICONE_NOTE;
   }
   $("#l-titre").textContent = l.etat === "lancement" ? "Lancement…" : l.source ? (l.titre || "Titre inconnu") : "Rien en lecture";
-  $("#l-artiste").textContent = l.source ? l.artiste || "" : "Appui court sur le bouton pour lancer la radio";
+  $("#l-artiste").textContent = l.source ? l.artiste || "" : "Tourner le bouton pour lancer la radio";
   $("#l-album").textContent = l.album || "";
   $("#l-arret").hidden = l.etat !== "lecture" && l.etat !== "lancement";
   $("#l-pochette").classList.toggle("vide", !(l.source === "spotify" ? l.pochette : l.source === "radio" && (l.visuel || l.logo)));

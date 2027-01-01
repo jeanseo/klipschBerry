@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Bouton poussoir -> radios (France Inter, FIP, Nova...) avec annonce vocale.
+"""Encodeur rotatif KY-040 -> radios (France Inter, FIP, Nova...) avec annonce vocale.
 
-Appui court      : station suivante (ou reprise de la derniere si la radio est arretee).
-                   Met d'abord Spotify en pause si Klipsch est l'appareil Spotify actif.
-Double appui     : ajoute le titre en cours (Spotify, ou radio si le titre est connu)
+Rotation horaire : station suivante ; sens inverse : station precedente. La station est
+                   annoncee, la radio demarre DELAI s apres le dernier cran. Met d'abord
+                   Spotify en pause si Klipsch est l'appareil Spotify actif.
+Clic             : pause / lecture. Radio en cours -> arret ; Spotify en cours sur Klipsch ->
+                   pause ; rien en cours -> reprise de la derniere source (Spotify en pause
+                   sur Klipsch, sinon la derniere station). Pi eteint : le clic le rallume.
+Double clic      : ajoute le titre en cours (Spotify, ou radio si le titre est connu)
                    a la playlist Spotify choisie dans radio-admin.
-Triple appui     : coupe radio/Spotify et lance, selon config.json, le morceau Spotify choisi
+Triple clic      : coupe radio/Spotify et lance, selon config.json, le morceau Spotify choisi
                    ou une playlist a partir d'un titre tire au hasard
                    (choisis dans radio-admin ; rien si rien n'est choisi).
-Maintien 1 s     : arret de la radio.
-Maintien 5 s     : extinction du Pi. Un appui sur le bouton (GPIO3) le rallume.
+Maintien 5 s     : extinction du Pi. Un clic (bouton de l'encodeur sur GPIO3) le rallume.
 
 Quand l'enceinte USB est absente (eteinte), la radio s'arrete au bout de 10 s et reprend
 si l'enceinte revient ; le Pi s'eteint apres arret_auto_min minutes (config.json,
@@ -20,7 +23,7 @@ Si le flux s'arrete tout seul (coupure reseau, flux en panne), il est relance.
 stations.tsv et config.json sont relus a chaud (modifies par radio-admin).
 radio-admin envoie aussi des commandes (choix d'une station, Spotify, arret) sur un socket
 local : radio-bouton reste seul maitre de la radio (station courante, relance du flux).
-Les appuis courts sont comptes : l'action part FENETRE_APPUIS s apres le dernier appui.
+Les clics sont comptes : l'action part FENETRE_APPUIS s apres le dernier clic.
 """
 import json
 import os
@@ -31,16 +34,19 @@ import threading
 import time
 from pathlib import Path
 
-from gpiozero import Button
+from gpiozero import Button, RotaryEncoder
 
 import radio_commun as rc
 
-GPIO = int(os.environ.get("RADIO_GPIO", "3"))   # GPIO3 : seule broche qui rallume un Pi 3 arrete
-DELAI = 1.5              # secondes de calme apres le dernier appui avant de lancer la station
+GPIO = int(os.environ.get("RADIO_GPIO", "3"))   # SW de l'encodeur ; GPIO3 : seule broche qui rallume un Pi 3 arrete
+GPIO_CLK = int(os.environ.get("RADIO_CLK", "17"))   # CLK de l'encodeur (inverser CLK et DT pour inverser le sens)
+GPIO_DT = int(os.environ.get("RADIO_DT", "27"))     # DT de l'encodeur
+DELAI = 1.5              # secondes de calme apres le dernier cran avant de lancer la station
 DELAI_EXTINCTION = 5.0   # secondes de maintien pour eteindre le Pi
-FENETRE_APPUIS = 0.6     # secondes max entre deux appuis d'un double ou triple appui
+FENETRE_APPUIS = 0.6     # secondes max entre deux clics d'un double ou triple clic
 BASE = Path.home() / ".local/share/radio-bouton"
 ETAT = BASE / "derniere"
+SOURCE = BASE / "derniere-source"   # « radio » ou « spotify » : relancee au demarrage si c'est la radio
 FICHIER_STATIONS = BASE / "stations.tsv"
 CONFIG = BASE / "config.json"
 SOLOIST = "/usr/local/bin/soloist"
@@ -61,15 +67,22 @@ STATIONS = lire_stations()
 mtime_stations = FICHIER_STATIONS.stat().st_mtime
 
 verrou = threading.Lock()
-minuterie = None   # lance la station DELAI secondes apres le dernier appui
+minuterie = None   # lance la station DELAI secondes apres le dernier cran
 voix = None        # processus pw-play de l'annonce en cours
 tenu = False       # le bouton a ete maintenu (l'appui ne compte pas comme court)
 eteint = False
 voulu = False      # la radio doit jouer (sinon un arret de MPD est volontaire)
-appuis = 0         # nombre d'appuis courts rapproches
+appuis = 0         # nombre de clics rapproches
 compteur = None    # declenche l'action FENETRE_APPUIS s apres le dernier appui
 preparation = False   # une station choisie dans l'interface web est en cours de lancement
 lancement = None      # thread lancer() d'une commande de l'interface web
+try:   # ce que le clic reprend quand rien ne joue, et ce que le demarrage relance
+    derniere_source = "spotify" if SOURCE.read_text().strip() == "spotify" else "radio"
+except OSError:
+    derniere_source = "radio"
+crans = 0                   # crans de l'encodeur pas encore traites (+ horaire, - inverse)
+verrou_crans = threading.Lock()
+cran_evt = threading.Event()
 try:
     index = int(ETAT.read_text()) % len(STATIONS)
 except Exception:
@@ -129,7 +142,10 @@ def stopper():
     """Arret volontaire de la radio (ne pas relancer le flux)."""
     global voulu
     voulu = False
-    mpc("stop")
+    # MPD met 2 a 4 s a lacher un flux HLS : le volume a 0 coupe le son tout de suite (~15 ms),
+    # l'arret du flux se fait en arriere-plan (lancer() remet le volume de la station)
+    mpc("volume", "0")
+    subprocess.Popen(["mpc", "-q", "stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 VOLUME_DEFAUT = 60   # % du mixer logiciel de MPD ; ~ l'ancien niveau (courbe exponentielle de MPD)
 
@@ -146,6 +162,17 @@ def precharger():
     mpc("volume", "0")
     mpc("clear"); mpc("add", STATIONS[index][1].strip()); mpc("play")
 
+def noter_source(source):
+    """Retient la derniere source ecoutee, aussi d'un demarrage a l'autre."""
+    global derniere_source
+    if source == derniere_source:
+        return
+    derniere_source = source
+    try:
+        SOURCE.write_text(source)
+    except OSError as e:
+        print(f"{SOURCE.name} : {e}", flush=True)
+
 def lancer():
     global voulu
     with verrou:
@@ -158,6 +185,7 @@ def lancer():
         mpc("volume", str(volume_station(STATIONS[index])))   # mixer logiciel de MPD
         ETAT.write_text(str(index))
         voulu = True
+        noter_source("radio")
         print(f"lecture : {nom}", flush=True)
 
 def surveiller_flux():
@@ -226,6 +254,7 @@ def arreter_pour_spotify():
         print("flux Spotify reactive sans lecture : ignore", flush=True)
         return
     with verrou:
+        noter_source("spotify")
         if (minuterie and minuterie.is_alive()) or en_lecture():
             if minuterie:
                 minuterie.cancel()
@@ -305,6 +334,7 @@ def jouer_playlist_hasard(playlist):
 
 def triple():
     with verrou:
+        noter_source("spotify")
         if minuterie:
             minuterie.cancel()
         if voix and voix.poll() is None:
@@ -313,12 +343,12 @@ def triple():
     t = config_triple()
     if t.get("mode") == "playlist":
         if not t.get("playlist_id"):
-            print("triple appui : aucune playlist choisie (interface web)", flush=True)
+            print("triple clic : aucune playlist choisie (interface web)", flush=True)
             return
         threading.Thread(target=jouer_playlist_hasard, args=(t["playlist_id"],), daemon=True).start()
         return
     if not t.get("uri"):
-        print("triple appui : aucun morceau choisi (interface web)", flush=True)
+        print("triple clic : aucun morceau choisi (interface web)", flush=True)
         return
     debut_ms = int(float(t.get("debut_s") or 0) * 1000)
     threading.Thread(target=jouer_spotify, args=(t["uri"], debut_ms), daemon=True).start()
@@ -352,27 +382,26 @@ def double():
             raise rc.ErreurSpotify("aucune playlist choisie (interface web)")
         uri, quoi = titre_en_cours()
         if not uri:
-            print(f"double appui : {quoi}", flush=True)
+            print(f"double clic : {quoi}", flush=True)
             annoncer(annonce_systeme("ajout_echec"))
             return
         if rc.dans_playlist(playlist, uri):
-            print(f"double appui : deja dans la playlist : {quoi}", flush=True)
+            print(f"double clic : deja dans la playlist : {quoi}", flush=True)
             annoncer(annonce_systeme("ajout_deja"))
             return
         rc.ajouter(playlist, uri)
-        print(f"double appui : ajoute : {quoi}", flush=True)
+        print(f"double clic : ajoute : {quoi}", flush=True)
         annoncer(annonce_systeme("ajout_ok"))
     except Exception as e:
-        print(f"double appui impossible : {e}", flush=True)
+        print(f"double clic impossible : {e}", flush=True)
         annoncer(annonce_systeme("ajout_echec"))
 
-def simple():
+def changer_station(pas):
+    """pas crans vers l'avant (horaire) ou l'arriere ; 0 = reprise de la station courante."""
     global index, minuterie
     with verrou:
         recharger_stations()
-        if (minuterie and minuterie.is_alive()) or en_lecture():
-            index = (index + 1) % len(STATIONS)
-        # sinon : reprise de la derniere station
+        index = (index + pas) % len(STATIONS)
         threading.Thread(target=pause_spotify, daemon=True).start()
         stopper()
         annoncer(voix_station(STATIONS[index]))
@@ -382,21 +411,72 @@ def simple():
         minuterie = threading.Timer(DELAI, lancer)
         minuterie.start()
 
+def lecture_pause():
+    """Clic simple : met en pause ce qui joue, sinon reprend la derniere source."""
+    with verrou:
+        if voulu or (minuterie and minuterie.is_alive()):   # radio en cours (ou en lancement)
+            if minuterie:
+                minuterie.cancel()
+            if voix and voix.poll() is None:
+                voix.terminate()
+            stopper()
+            print("clic : radio en pause", flush=True)
+            return
+        source = derniere_source
+    try:
+        if spotify_actif():
+            statut = soloist_statut()
+            if statut == "playing":
+                subprocess.run([SOLOIST, "ctl", "pause"], capture_output=True, timeout=5)
+                print("clic : Spotify en pause", flush=True)
+                return
+            if statut == "paused" and source == "spotify":
+                subprocess.run([SOLOIST, "ctl", "play"], capture_output=True, timeout=10)
+                print("clic : reprise de Spotify", flush=True)
+                return
+    except Exception as e:
+        print(f"soloist : {e}", flush=True)
+    print("clic : reprise de la radio", flush=True)
+    changer_station(0)
+
+def tourne(sens):
+    """Callback de l'encodeur : ne bloque pas, les crans sont traites par traiter_crans()."""
+    global crans
+    with verrou_crans:
+        crans += sens
+    cran_evt.set()
+
+def traiter_crans():
+    """Regroupe les crans tournes vite : une seule annonce pour la station d'arrivee."""
+    global crans
+    while True:
+        cran_evt.wait()
+        cran_evt.clear()
+        with verrou_crans:
+            n, crans = crans, 0
+        if n and not eteint:
+            print(f"encodeur : {n:+d} cran(s)", flush=True)
+            with verrou:
+                radio = voulu or (minuterie and minuterie.is_alive())
+            if not radio:   # radio arretee (Spotify, pause...) : le 1er cran reprend la meme station
+                n -= 1 if n > 0 else -1
+            changer_station(n)
+
 def fin_appuis():
     global appuis
     n, appuis = appuis, 0
     if eteint or n == 0:
         return
-    print(f"{n} appui(s)", flush=True)
+    print(f"{n} clic(s)", flush=True)
     if n == 1:
-        simple()
+        lecture_pause()
     elif n == 2:
         double()
     else:
         triple()
 
 def court():
-    """Appui court : on attend FENETRE_APPUIS s pour savoir s'il est simple, double ou triple."""
+    """Clic : on attend FENETRE_APPUIS s pour savoir s'il est simple, double ou triple."""
     global appuis, compteur
     appuis += 1
     if compteur:
@@ -415,17 +495,6 @@ def annuler_appuis():
         compteur.cancel()
     appuis = 0
 
-def arret_radio():
-    global tenu
-    tenu = True
-    annuler_appuis()   # un maintien annule les appuis courts qui le precedent
-    with verrou:
-        if minuterie:
-            minuterie.cancel()
-        stopper()
-        annoncer(annonce_systeme("arret"))
-        print("arret", flush=True)
-
 def eteindre():
     global eteint
     eteint = True
@@ -439,13 +508,13 @@ def eteindre():
     subprocess.run(["sudo", "-n", "/usr/bin/systemctl", "poweroff"])
 
 def maintenu():
-    """Appele chaque seconde tant que le bouton reste enfonce."""
+    """Bouton enfonce DELAI_EXTINCTION s : extinction du Pi."""
+    global tenu
     if eteint:
         return
-    if bouton.held_time >= DELAI_EXTINCTION:
-        eteindre()
-    elif not tenu:
-        arret_radio()
+    tenu = True
+    annuler_appuis()   # un maintien annule les clics qui le precedent
+    eteindre()
 
 def relache():
     global tenu
@@ -586,6 +655,7 @@ def commande(ligne):
         return "ok"
     if action == "spotify":
         with verrou:
+            noter_source("spotify")
             if minuterie:
                 minuterie.cancel()
             stopper()
@@ -598,7 +668,7 @@ def commande(ligne):
             if minuterie:
                 minuterie.cancel()
             stopper()
-            annoncer(annonce_systeme("arret"))   # « Radio arrêtée », comme le maintien du bouton
+            annoncer(annonce_systeme("arret"))   # « Radio arrêtée »
         pause_spotify()
         print("interface web : arret", flush=True)
         return "ok"
@@ -627,19 +697,34 @@ def ecouter_commandes():
 SILENCE_PRET = 1.5   # s de souffle tres faible avant « Radio prête » : au boot, l'enceinte se reveille sur un signal et en mange le debut
 
 def annoncer_pret():
+    """« Radio prete », puis reprise de la derniere station si la radio etait la derniere source ecoutee."""
     attendre_sortie_usb(90)   # l'enceinte peut mettre un moment a apparaitre au boot
     annoncer(annonce_systeme("pret"), silence=SILENCE_PRET)
+    voix.wait()
+    with verrou:
+        occupe = voulu or (minuterie and minuterie.is_alive()) or eteint or derniere_source != "radio"
+    if occupe:   # un geste ou l'interface a deja lance quelque chose, ou Spotify etait la derniere source
+        return
+    if not sortie_usb():   # enceinte absente : rien a jouer
+        print("demarrage : enceinte absente, radio non relancee", flush=True)
+        return
+    print("demarrage : reprise de la derniere station", flush=True)
+    changer_station(0)
 
 
-bouton = Button(GPIO, pull_up=True, bounce_time=0.05, hold_time=1.0, hold_repeat=True)
+bouton = Button(GPIO, pull_up=True, bounce_time=0.05, hold_time=DELAI_EXTINCTION)
 bouton.when_pressed = appuye
 bouton.when_held = maintenu
 bouton.when_released = relache
+encodeur = RotaryEncoder(GPIO_CLK, GPIO_DT, max_steps=0)
+encodeur.when_rotated_clockwise = lambda: tourne(1)
+encodeur.when_rotated_counter_clockwise = lambda: tourne(-1)
+threading.Thread(target=traiter_crans, daemon=True).start()
 threading.Thread(target=surveiller_spotify, daemon=True).start()
 threading.Thread(target=annoncer_pret, daemon=True).start()
 threading.Thread(target=surveiller_enceinte, daemon=True).start()
 threading.Thread(target=surveiller_sortie, daemon=True).start()
 threading.Thread(target=surveiller_flux, daemon=True).start()
 threading.Thread(target=ecouter_commandes, daemon=True).start()
-print(f"radio-bouton pret sur GPIO{GPIO}, {len(STATIONS)} stations", flush=True)
+print(f"radio-bouton pret : clic GPIO{GPIO}, encodeur GPIO{GPIO_CLK}/GPIO{GPIO_DT}, {len(STATIONS)} stations", flush=True)
 signal.pause()

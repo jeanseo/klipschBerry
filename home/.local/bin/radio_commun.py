@@ -36,12 +36,12 @@ ANNONCES_DEFAUT = {
     "ajout_echec": "Titre non trouvé",
 }
 ANNONCES_LIBELLES = {
-    "arret": "Arrêt (maintien 1 s)",
+    "arret": "Arrêt (bouton Arrêter de l'interface)",
     "pret": "Démarrage du Pi",
     "extinction": "Extinction (maintien 5 s)",
-    "ajout_ok": "Double appui : titre ajouté",
-    "ajout_deja": "Double appui : déjà présent",
-    "ajout_echec": "Double appui : titre non trouvé",
+    "ajout_ok": "Double clic : titre ajouté",
+    "ajout_deja": "Double clic : déjà présent",
+    "ajout_echec": "Double clic : titre non trouvé",
 }
 
 

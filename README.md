@@ -4,35 +4,62 @@ Raspberry Pi 3 B+ branché en USB sur une enceinte Klipsch, qui sert à la fois 
 
 - **récepteur Spotify Connect** (appareil « Klipsch »), avec [Spotify Soloist](https://soloist-builds.spotifycdn.com/) ;
 - **radio** France Inter, FIP et ses webradios, et Radio Nova, avec MPD ;
-- **commande par un seul bouton poussoir**, avec des annonces vocales générées par [Piper](https://github.com/OHF-Voice/piper1-gpl).
+- **commande par un encodeur rotatif KY-040** nu (bouton qui tourne et se clique), avec des annonces vocales générées par [Piper](https://github.com/OHF-Voice/piper1-gpl).
 
 ## Le bouton
 
+Un encodeur rotatif KY-040 : on le tourne par crans, et on clique en appuyant sur l'axe.
+
 | Geste | Pi allumé | Pi éteint |
 |---|---|---|
-| appui court | station suivante, annoncée par la voix (la radio démarre 1,5 s après le dernier appui) ; si la radio est arrêtée, reprise de la dernière station | démarre le Pi, puis « Radio prête » |
-| double appui rapide | ajoute le titre en cours à la playlist Spotify choisie dans l'interface web (voir plus bas) ; une annonce confirme : ajouté, déjà présent ou titre non trouvé | |
-| triple appui rapide | coupe la radio ou Spotify et lance, au choix dans l'interface web : un morceau Spotify précis à partir de la seconde de départ réglée, ou une playlist à partir d'un titre tiré au hasard, puis en lecture aléatoire | |
-| maintien 1 s | « Radio arrêtée » | |
+| rotation sens horaire | la radio se coupe, puis la station suivante est annoncée par la voix (la radio démarre 1,5 s après le dernier cran ; plusieurs crans rapides sautent plusieurs stations avec une seule annonce) ; si la radio était arrêtée (Spotify, pause), le premier cran reprend la station écoutée en dernier | |
+| rotation sens inverse | station précédente, de la même façon | |
+| clic | pause / lecture : la radio en cours s'arrête, Spotify en cours sur l'enceinte se met en pause ; si rien ne joue, reprise de la dernière source (Spotify s'il était en pause sur l'enceinte et écouté en dernier, sinon la dernière station) | démarre le Pi, puis « Radio prête » ; si la radio était la dernière source écoutée, la dernière station est annoncée et reprend aussitôt (pas si l'enceinte est éteinte) |
+| double clic rapide | ajoute le titre en cours à la playlist Spotify choisie dans l'interface web (voir plus bas) ; une annonce confirme : ajouté, déjà présent ou titre non trouvé | |
+| triple clic rapide | coupe la radio ou Spotify et lance, au choix dans l'interface web : un morceau Spotify précis à partir de la seconde de départ réglée, ou une playlist à partir d'un titre tiré au hasard, puis en lecture aléatoire | |
 | maintien 5 s | « Extinction », puis arrêt propre du Pi | |
 
 Entre Spotify et la radio, c'est toujours la dernière action qui gagne :
 
-- un appui sur le bouton met Spotify en pause, seulement si Klipsch est l'appareil Spotify actif ;
+- tourner le bouton met Spotify en pause, seulement si Klipsch est l'appareil Spotify actif ;
 - quand Spotify se met à jouer sur l'enceinte, la radio s'arrête.
 
 ### Câblage
 
-Le bouton se branche entre le **GPIO3 (pin 5)** et une **masse (pin 9)**. Aucune résistance n'est nécessaire.
+Encodeur KY-040 nu (sans carte) : 3 broches d'un côté pour la rotation (`A`, `C` commun au milieu, `B`), 2 de l'autre pour le clic (`S1`, `S2`, sans sens).
 
-Le GPIO3 est la seule broche qui peut rallumer un Pi 3 arrêté. L'I2C doit donc rester désactivé.
+```
+              A   C   B
+              │   │   │
+           ┌──┴───┴───┴──┐
+           │     (◎)     │   axe vers soi
+           └───┬─────┬───┘
+               │     │
+              S1    S2
+```
+
+| Encodeur | Pi |
+|---|---|
+| `A` | **GPIO17 (pin 11)** |
+| `C` | **masse (pin 9)** |
+| `B` | **GPIO27 (pin 13)** |
+| `S1` | **GPIO3 (pin 5)** |
+| `S2` | **masse (pin 14)** |
+
+Aucune résistance ni alimentation à ajouter : `radio-bouton` active les résistances de tirage internes du Pi sur GPIO17 et GPIO27, et le GPIO3 a la sienne sur la carte du Pi.
+
+Le clic doit rester sur le GPIO3 : c'est la seule broche qui peut rallumer un Pi 3 arrêté. L'I2C doit donc rester désactivé.
+
+Si le sens de rotation est inversé, échanger les fils `A` et `B` (ou les variables d'environnement `RADIO_CLK` et `RADIO_DT` du service). En cas de crans sautés ou doublés, un condensateur de 100 nF entre `A` et `C` et un autre entre `B` et `C` filtrent les rebonds.
 
 ```
  pin 1  3V3    ● ●  pin 2
  pin 3  GPIO2  ● ●  pin 4
- pin 5  GPIO3  ● ●  pin 6     ◄── bouton
+ pin 5  GPIO3  ● ●  pin 6           S1 ──► pin 5
  pin 7  GPIO4  ● ●  pin 8
- pin 9  GND    ● ●  pin 10    ◄── bouton
+ pin 9  GND    ● ●  pin 10          C  ──► pin 9
+ pin 11 GPIO17 ● ●  pin 12          A  ──► pin 11
+ pin 13 GPIO27 ● ●  pin 14          B  ──► pin 13,  S2 ──► pin 14
 ```
 
 ## Interface web
@@ -44,7 +71,7 @@ Le GPIO3 est la seule broche qui peut rallumer un Pi 3 arrêté. L'I2C doit donc
 - générer les annonces vocales manquantes et les écouter ;
 - connecter l'API Spotify et choisir la playlist du double appui, saisir la clé OpenAPI Radio France ;
 - délai de l'**arrêt automatique** quand l'enceinte est éteinte ;
-- onglet **Lecture** (page d'accueil) : titre, artiste et source en cours, actualisés toutes les 5 s ; pour Spotify (si l'enceinte est l'appareil actif), pochette, album, playlist et avancement ; pour la radio, nom de la station, titre diffusé et pochette si Radio France la fournit, sinon le logo de la station (livemeta de Radio France, puis OpenAPI, puis API Nova, puis titre ICY, gardé 20 s en cache pour ménager le quota OpenAPI) ; bouton **J'aime** : pour Spotify, ajoute le morceau aux « Titres likés » (ou l'en retire, le cœur plein indique un titre déjà liké) ; pour la radio, ajoute le titre diffusé à la playlist du double appui (même recherche sur Spotify, en vérifiant l'artiste ; le bouton indique « Ajouté à » ou « Déjà dans ») ; en dessous, choix de la source : Spotify (reprise de la lecture sur l'enceinte) ou une des stations actives, et bouton « Arrêter ». La commande passe par `radio-bouton` (socket `~/.local/share/radio-bouton/commande.sock`) : un appui court continue ensuite à partir de la station choisie ;
+- onglet **Lecture** (page d'accueil) : titre, artiste et source en cours, actualisés toutes les 5 s ; pour Spotify (si l'enceinte est l'appareil actif), pochette, album, playlist et avancement ; pour la radio, nom de la station, titre diffusé et pochette si Radio France la fournit, sinon le logo de la station (livemeta de Radio France, puis OpenAPI, puis API Nova, puis titre ICY, gardé 20 s en cache pour ménager le quota OpenAPI) ; bouton **J'aime** : pour Spotify, ajoute le morceau aux « Titres likés » (ou l'en retire, le cœur plein indique un titre déjà liké) ; pour la radio, ajoute le titre diffusé à la playlist du double appui (même recherche sur Spotify, en vérifiant l'artiste ; le bouton indique « Ajouté à » ou « Déjà dans ») ; en dessous, choix de la source : Spotify (reprise de la lecture sur l'enceinte) ou une des stations actives, et bouton « Arrêter ». La commande passe par `radio-bouton` (socket `~/.local/share/radio-bouton/commande.sock`) : tourner le bouton continue ensuite à partir de la station choisie ;
 - onglet **Journal** : messages des services (`radio-bouton`, `radio-admin`, `soloist`, `mpd`, `soloist-update`) depuis le démarrage du Pi, avec leur état, un filtre et l'actualisation automatique ;
 - choisir ce que lance le triple appui : un morceau précis (lien `open.spotify.com`, URI `spotify:…` ou identifiant ; morceau, album ou playlist) et la seconde de départ, ou une playlist de la bibliothèque Spotify (créée ou suivie, ou les « Titres likés »), lue à partir d'un titre tiré au hasard.
 
@@ -55,13 +82,13 @@ Le GPIO3 est la seule broche qui peut rallumer un Pi 3 arrêté. L'I2C doit donc
 
 Le service worker (page gardée en cache quand le Pi est éteint) ne fonctionne donc qu'en https ou sur `localhost` ; en http sur le réseau local, le navigateur l'ignore, sans gêner le reste. Les icônes sont dans `home/.local/share/radio-admin/` (`icone.svg`, d'où sont tirés les PNG).
 
-`radio-bouton` relit `stations.tsv` et `config.json` à chaque appui : rien à redémarrer. Toutes les annonces sont nommées d'après le texte lu (`st-<sha1>.wav`), donc réordonner ne demande pas de régénérer. L'interface n'a pas de mot de passe : ne pas l'exposer hors du réseau local.
+`radio-bouton` relit `stations.tsv` et `config.json` à chaque geste : rien à redémarrer. Toutes les annonces sont nommées d'après le texte lu (`st-<sha1>.wav`), donc réordonner ne demande pas de régénérer. L'interface n'a pas de mot de passe : ne pas l'exposer hors du réseau local.
 
 Après des modifications faites dans l'interface, `./pull.sh` les rapatrie dans le dépôt. `./deploy.sh` refuse d'écraser des modifications non rapatriées (sauf `--force`).
 
-### Double appui : ajouter le titre en cours à une playlist
+### Double clic : ajouter le titre en cours à une playlist
 
-Les appuis courts sont comptés : l'action part 0,6 s après le dernier appui. Un appui simple réagit donc avec 0,6 s de retard, et pour faire défiler les stations il faut laisser plus de 0,6 s entre deux appuis.
+Les clics sont comptés : l'action part 0,6 s après le dernier clic. Un clic simple (pause / lecture) réagit donc avec 0,6 s de retard.
 
 Le titre en cours vient :
 
@@ -87,7 +114,7 @@ Les jetons sont dans `~/.local/share/radio-bouton/spotify-auth.json` sur le Pi (
 ## Économie d'énergie
 
 - **Radio coupée avec l'enceinte** : quand l'enceinte disparaît (éteinte) depuis 10 s, `radio-bouton` arrête la radio, pour ne plus télécharger le flux pour rien. Si l'enceinte revient avant l'arrêt automatique et que rien n'a été lancé entre-temps, la radio reprend sur la même station. Le délai de 10 s évite de couper la radio quand le sélecteur de source de l'enceinte interrompt l'USB (environ 2 s).
-- **Arrêt automatique** : `radio-bouton` éteint le Pi quand l'enceinte USB est absente (enceinte éteinte) depuis `arret_auto_min` minutes (`config.json`, 60 par défaut, 0 = jamais, réglable dans l'interface web). Un appui sur le bouton le rallume. Pendant l'arrêt, la Klipsch n'apparaît plus dans Spotify et l'interface web est inaccessible.
+- **Arrêt automatique** : `radio-bouton` éteint le Pi quand l'enceinte USB est absente (enceinte éteinte) depuis `arret_auto_min` minutes (`config.json`, 60 par défaut, 0 = jamais, réglable dans l'interface web). Un clic sur le bouton le rallume. Pendant l'arrêt, la Klipsch n'apparaît plus dans Spotify et l'interface web est inaccessible.
 - **Bluetooth et sortie jack désactivés** dans `/boot/firmware/config.txt` (fichier système, non géré par `deploy.sh`) ; le service `bluetooth` est désactivé :
 
   ```
